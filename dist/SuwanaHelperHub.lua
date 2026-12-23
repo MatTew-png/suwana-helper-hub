@@ -162,6 +162,7 @@ local FISH_CFG = {
 	ROD_SLOT = 3,              -- ช่อง Hotbar เบ็ด (ค่าเริ่มต้นช่อง 3 สำหรับเบ็ดพญานาค)
 	CAST_POWER = 75,           -- แรงเหวี่ยงเบ็ด 20-100 (%)
 	AUTO_SELL = true,          -- ขายปลาออโต้เมื่อกระเป๋าเต็ม
+	FAST_SELL = true,          -- ขายทันทีผ่าน Trade Remote เมื่อเดินถึงหน้าร้าน (พับจอได้/ไม่รอ UI)
 	SELL_RESERVE_SLOTS = 0,    -- 0 = เต็มเป๊ะค่อยไปขาย
 	WAIT_BITE_TIMEOUT = 22,
 	REEL_TIMEOUT = 46,
@@ -1433,7 +1434,7 @@ function AutoCultivation.stepLoop()
 end
 
 -- =========================================================
--- [MODULE 6] AutoFishing v6.4 — ตกปลา + มินิเกม Adaptive PD + ขายปลาผ่าน UI จริง
+-- [MODULE 6] AutoFishing v6.5 — ตกปลา + มินิเกมเกาะปลาแน่น ~3-4 วิ + พับจอได้ + ขายทันที
 -- =========================================================
 local AutoFishing = {}
 AutoFishing.bridge = FishingAnimator.Bridge
@@ -1474,7 +1475,7 @@ local function smoothFace(hrp, lookVec, duration)
 		local alpha = math.clamp((os.clock() - t0) / duration, 0, 1)
 		local eased = alpha * alpha * (3 - 2 * alpha)
 		hrp.CFrame = CFrame.new(hrp.Position) * startRot:Lerp(endRot, eased)
-		RunService.RenderStepped:Wait()
+		RunService.Heartbeat:Wait()
 	end
 	if hrp.Parent then
 		hrp.CFrame = CFrame.new(hrp.Position) * endRot
@@ -1558,7 +1559,7 @@ function AutoFishing.setMouseHeld(isDown)
 	local ok = pcall(function()
 		VirtualInputManager:SendMouseButtonEvent(x, y, 0, isDown, game, 1)
 	end)
-	if not ok then
+	if not ok and UserInputService.WindowFocused then
 		pcall(function()
 			local fn = isDown and mouse1press or mouse1release
 			if type(fn) == "function" then
@@ -1570,7 +1571,7 @@ end
 
 function AutoFishing.clickOnce()
 	AutoFishing.setMouseHeld(true)
-	task.wait(randRange(0.06, 0.085))
+	task.wait(randRange(0.045, 0.065))
 	AutoFishing.setMouseHeld(false)
 end
 
@@ -1602,7 +1603,7 @@ function AutoFishing.clickGuiButton(btn, extraOffsetY)
 		pcall(function()
 			VirtualInputManager:SendMouseMoveEvent(mx, my, game)
 		end)
-		RunService.RenderStepped:Wait()
+		RunService.Heartbeat:Wait()
 	end
 	AutoFishing.cursorX = tx
 	AutoFishing.cursorY = ty
@@ -1921,7 +1922,65 @@ function AutoFishing.sellAllFishNow()
 
 	local _, _, hrp = AutoMiner.getCharParts()
 	if hrp and AutoFishing.sellSpot then
-		smoothFace(hrp, AutoFishing.sellSpot.LookVector, 0.24)
+		smoothFace(hrp, AutoFishing.sellSpot.LookVector, 0.18)
+	end
+
+	-- Fast Sell mode (default): invoke FishBuyer.Trade("SellAll") directly with zero UI delay (100% Alt-Tab safe)
+	if FISH_CFG.FAST_SELL then
+		local fastPayload = { count = math.max(1, AutoFishing.fishInBag), total = 0 }
+		AutoFishing.setStatus(string.format("ขายปลาทันที (%d ตัว)...", fastPayload.count))
+		local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
+			return FishBuyerTrade:InvokeServer("SellAll", fastPayload)
+		end)
+		if okFast and fastOk == true then
+			local earnedNum = math.floor(tonumber(fastEarned) or 0)
+			if earnedNum > 0 then
+				AutoFishing.setStatus(string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum))
+			else
+				AutoFishing.setStatus("ขายปลาทันทีเรียบร้อย!")
+			end
+			BagAction:FireServer("ready")
+			task.wait(0.28)
+			return true
+		end
+		-- Fallback if server expects FishBuyer.Open exact total
+		local prevAt = AutoFishing.lastBuyerAt
+		if hrp then
+			AutoFishing.triggerNearestBuyerPrompt(hrp.Position, true)
+		end
+		local wt = os.clock()
+		while (os.clock() - wt) < 1.2 and AutoFishing.lastBuyerAt == prevAt do
+			task.wait(0.05)
+		end
+		if AutoFishing.lastBuyerData and type(AutoFishing.lastBuyerData.fish) == "table" and #AutoFishing.lastBuyerData.fish > 0 then
+			local exactPayload = {
+				count = #AutoFishing.lastBuyerData.fish,
+				total = tonumber(AutoFishing.lastBuyerData.total) or 0,
+			}
+			local okExact, exOk, exMsg, _, exEarned = pcall(function()
+				return FishBuyerTrade:InvokeServer("SellAll", exactPayload)
+			end)
+			if okExact and exOk == true then
+				local earnedNum = math.floor(tonumber(exEarned) or 0)
+				AutoFishing.setStatus(earnedNum > 0 and string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum) or "ขายปลาทันทีเรียบร้อย!")
+			elseif okExact and type(exMsg) == "string" and #exMsg > 0 then
+				AutoFishing.setStatus("ขายปลา: " .. exMsg)
+			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
+				AutoFishing.setStatus("ขายปลา: " .. fastMsg)
+			end
+			local bg = PlayerGui:FindFirstChild("FishBuyerGui")
+			if bg and bg.Enabled then
+				local closeBtn = AutoFishing.findBuyerButton(bg, function(b)
+					return b.Text == "✕" or b.Text == "×" or b.Text == "X"
+				end)
+				if closeBtn then
+					AutoFishing.clickGuiButton(closeBtn, AutoFishing.uiClickOffsetY)
+				end
+			end
+			BagAction:FireServer("ready")
+			task.wait(0.30)
+			return true
+		end
 	end
 
 	task.wait(randRange(0.30, 0.50))
@@ -2220,7 +2279,7 @@ function AutoFishing.playReelMinigame()
 				end
 				trackObj, zoneBar, fishMarker = nil, nil, nil
 				lockedReported = false
-				RunService.RenderStepped:Wait()
+				RunService.Heartbeat:Wait()
 				continue
 			end
 
@@ -2229,10 +2288,10 @@ function AutoFishing.playReelMinigame()
 			local zoneN = (zY + zoneBar.AbsoluteSize.Y * 0.5 - trackTop) / trackH
 			local fishN = (fY + fishMarker.AbsoluteSize.Y * 0.5 - trackTop) / trackH
 
-			local alpha = 1 - math.exp(-dt * 36)
+			local alpha = 1 - math.exp(-dt * 48)
 			if prevFishN ~= nil and prevZoneN ~= nil then
-				local rawFishV = math.clamp((fishN - prevFishN) / dt, -5.0, 5.0)
-				local rawZoneV = math.clamp((zoneN - prevZoneN) / dt, -5.0, 5.0)
+				local rawFishV = math.clamp((fishN - prevFishN) / dt, -5.5, 5.5)
+				local rawZoneV = math.clamp((zoneN - prevZoneN) / dt, -5.5, 5.5)
 				smoothFishV = smoothFishV + (rawFishV - smoothFishV) * alpha
 				smoothZoneV = smoothZoneV + (rawZoneV - smoothZoneV) * alpha
 			end
@@ -2243,24 +2302,24 @@ function AutoFishing.playReelMinigame()
 			local maxCenter = 1 - halfZoneN - 0.01
 
 			local distFromCenter = math.abs(fishN - zoneN)
-			local chasing = (not AutoFishing.bridge.inZone) or (distFromCenter > halfZoneN * 0.52) or (math.abs(smoothFishV) > 0.30)
+			local chasing = (not AutoFishing.bridge.inZone) or (distFromCenter > halfZoneN * 0.38) or (math.abs(smoothFishV) > 0.22)
 
 			local targetN, predZoneN, deadband
 			if chasing then
-				targetN = math.clamp(fishN + smoothFishV * 0.075, minCenter, maxCenter)
-				predZoneN = zoneN + smoothZoneV * 0.11 + (smoothZoneV * math.abs(smoothZoneV)) * 0.06
-				deadband = math.clamp(halfZoneN * 0.10, 0.012, 0.032)
+				targetN = math.clamp(fishN + smoothFishV * 0.068, minCenter, maxCenter)
+				predZoneN = zoneN + smoothZoneV * 0.095 + (smoothZoneV * math.abs(smoothZoneV)) * 0.052
+				deadband = math.clamp(halfZoneN * 0.055, 0.006, 0.018)
 			else
-				targetN = math.clamp(fishN + smoothFishV * 0.04, minCenter, maxCenter)
-				predZoneN = zoneN + smoothZoneV * 0.125 + (smoothZoneV * math.abs(smoothZoneV)) * 0.07
-				deadband = math.clamp(halfZoneN * 0.17, 0.020, 0.048)
+				targetN = math.clamp(fishN + smoothFishV * 0.035, minCenter, maxCenter)
+				predZoneN = zoneN + smoothZoneV * 0.105 + (smoothZoneV * math.abs(smoothZoneV)) * 0.058
+				deadband = math.clamp(halfZoneN * 0.09, 0.010, 0.026)
 			end
 
 			local err = predZoneN - targetN
 			local desiredHold = nil
-			if fishN <= minCenter + 0.018 then
+			if fishN <= minCenter + 0.020 then
 				desiredHold = true
-			elseif fishN >= maxCenter - 0.018 and zoneN >= maxCenter - 0.035 and smoothZoneV >= -0.08 then
+			elseif fishN >= maxCenter - 0.020 and zoneN >= maxCenter - 0.030 and smoothZoneV >= -0.06 then
 				desiredHold = false
 			elseif err > deadband then
 				desiredHold = true
@@ -2269,18 +2328,18 @@ function AutoFishing.playReelMinigame()
 			end
 
 			if desiredHold ~= nil and desiredHold ~= AutoFishing.mouseHeld then
-				local minGap = chasing and randRange(0.038, 0.055) or nextMinHold
+				local minGap = chasing and randRange(0.018, 0.028) or nextMinHold
 				if (now - lastToggleAt) >= minGap then
 					AutoFishing.setMouseHeld(desiredHold)
 					lastToggleAt = now
-					nextMinHold = randRange(0.075, 0.115)
+					nextMinHold = randRange(0.038, 0.055)
 				end
 			end
 		else
 			AutoFishing.setStatus("กำลังดึงปลา (โหมดสำรอง)")
 			if AutoFishing.bridge.inZone then
 				fallbackOutSince = 0
-				if (now - lastToggleAt) >= 0.105 then
+				if (now - lastToggleAt) >= 0.085 then
 					AutoFishing.setMouseHeld(not AutoFishing.mouseHeld)
 					lastToggleAt = now
 				end
@@ -2290,7 +2349,7 @@ function AutoFishing.playReelMinigame()
 					fallbackDir = not AutoFishing.mouseHeld
 					AutoFishing.setMouseHeld(fallbackDir)
 					lastToggleAt = now
-				elseif (now - fallbackOutSince) >= 0.45 then
+				elseif (now - fallbackOutSince) >= 0.35 then
 					fallbackDir = not fallbackDir
 					fallbackOutSince = now
 					AutoFishing.setMouseHeld(fallbackDir)
@@ -2299,7 +2358,7 @@ function AutoFishing.playReelMinigame()
 			end
 		end
 
-		RunService.RenderStepped:Wait()
+		RunService.Heartbeat:Wait()
 	end
 
 	AutoFishing.setMouseHeld(false)
@@ -2307,19 +2366,19 @@ end
 
 function AutoFishing.hookBiteAndReel()
 	AutoFishing.setStatus("ปลากินเบ็ด! กดดึง...")
-	task.wait(randRange(0.14, 0.26))
+	task.wait(randRange(0.05, 0.10))
 	AutoFishing.clickOnce()
 
 	local waitReelT0 = os.clock()
 	while running and FISH_CFG.ENABLED and (os.clock() - waitReelT0) < 1.0 do
 		if AutoFishing.bridge.state == "reel" then
 			AutoFishing.playReelMinigame()
-			task.wait(randRange(0.75, 1.15))
+			task.wait(randRange(0.35, 0.52))
 			return
 		elseif AutoFishing.bridge.state == "idle" and (os.clock() - waitReelT0) > 0.45 then
 			return
 		end
-		task.wait(0.02)
+		RunService.Heartbeat:Wait()
 	end
 end
 
@@ -2376,7 +2435,7 @@ function AutoFishing.stepLoop()
 	local state = AutoFishing.bridge.state
 	if state == "reel" then
 		AutoFishing.playReelMinigame()
-		task.wait(randRange(0.75, 1.15))
+		task.wait(randRange(0.35, 0.52))
 		return
 	end
 
@@ -2388,7 +2447,7 @@ function AutoFishing.stepLoop()
 	if not state or state == "idle" or state == "catching" then
 		if state == "catching" then
 			AutoFishing.setStatus("จับปลาสำเร็จ!")
-			task.wait(randRange(0.85, 1.20))
+			task.wait(randRange(0.45, 0.65))
 			return
 		end
 		if closePanelFn then
@@ -2437,7 +2496,7 @@ function AutoFishing.stepLoop()
 				return
 			elseif s == "reel" then
 				AutoFishing.playReelMinigame()
-				task.wait(randRange(0.75, 1.15))
+				task.wait(randRange(0.35, 0.52))
 				return
 			elseif s == "idle" and (os.clock() - waitT0) > 1.8 then
 				break
@@ -2541,7 +2600,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v6.4 (หน้า 2)",
+	Text = "เมนูเสริม v6.5 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -3478,29 +3537,40 @@ local fishActRow = make("Frame", {
 }, fishPage)
 make("UIListLayout", {
 	FillDirection = Enum.FillDirection.Horizontal,
-	Padding = UDim.new(0, 6),
+	Padding = UDim.new(0, 4),
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, fishActRow)
 
 local fishAutoSellBtn = make("TextButton", {
 	LayoutOrder = 1,
-	Size = UDim2.new(0.58, -3, 1, 0),
+	Size = UDim2.new(0.38, -3, 1, 0),
 	BorderSizePixel = 0,
 	AutoButtonColor = false,
 	FontFace = ThaiUI.Font.BodyBold,
-	TextSize = 11,
+	TextSize = 10,
 	TextColor3 = Color.Ivory,
 }, fishActRow)
 make("UICorner", { CornerRadius = UDim.new(0, 6) }, fishAutoSellBtn)
 
-local fishSellNowBtn = make("TextButton", {
+local fishFastSellBtn = make("TextButton", {
 	LayoutOrder = 2,
-	Size = UDim2.new(0.42, -3, 1, 0),
+	Size = UDim2.new(0.34, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, fishActRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, fishFastSellBtn)
+
+local fishSellNowBtn = make("TextButton", {
+	LayoutOrder = 3,
+	Size = UDim2.new(0.28, -2, 1, 0),
 	BackgroundColor3 = Color.WoodLight,
 	BorderSizePixel = 0,
 	FontFace = ThaiUI.Font.BodyBold,
-	Text = "ขายปลาตอนนี้",
-	TextSize = 11,
+	Text = "ขายตอนนี้",
+	TextSize = 10,
 	TextColor3 = Color.GoldPale,
 }, fishActRow)
 make("UICorner", { CornerRadius = UDim.new(0, 6) }, fishSellNowBtn)
@@ -3724,7 +3794,9 @@ refreshUI = function()
 		toggleFishBtn.Text = "○ ออโต้ตกปลา: ปิดอยู่"
 	end
 	fishAutoSellBtn.BackgroundColor3 = FISH_CFG.AUTO_SELL and Color.Indigo or Color.WoodLight
-	fishAutoSellBtn.Text = FISH_CFG.AUTO_SELL and "เต็มแล้วไปขาย: เปิด" or "เต็มแล้วไปขาย: ปิด"
+	fishAutoSellBtn.Text = FISH_CFG.AUTO_SELL and "เต็ม→ขาย: เปิด" or "เต็ม→ขาย: ปิด"
+	fishFastSellBtn.BackgroundColor3 = FISH_CFG.FAST_SELL and Color.Jade or Color.WoodLight
+	fishFastSellBtn.Text = FISH_CFG.FAST_SELL and "ขายทันที ⚡" or "กด UI จริง"
 
 	local activeCount = (AUTO_CFG.ENABLED and 1 or 0)
 		+ (ESP_CFG.ENABLED and 1 or 0)
@@ -3987,8 +4059,15 @@ table.insert(connections, fishAutoSellBtn.Activated:Connect(function()
 	FISH_CFG.AUTO_SELL = not FISH_CFG.AUTO_SELL
 	refreshUI()
 end))
+table.insert(connections, fishFastSellBtn.Activated:Connect(function()
+	FISH_CFG.FAST_SELL = not FISH_CFG.FAST_SELL
+	refreshUI()
+end))
 table.insert(connections, fishSellNowBtn.Activated:Connect(function()
 	task.spawn(AutoFishing.sellAllFishNow)
+end))
+table.insert(connections, UserInputService.WindowFocusReleased:Connect(function()
+	AutoFishing.mouseHeld = false
 end))
 table.insert(connections, BagSync.OnClientEvent:Connect(function(data)
 	if type(data) ~= "table" then
