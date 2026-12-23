@@ -1670,10 +1670,11 @@ function AutoFishing.triggerNearestBuyerPrompt(origin)
 			end
 		end)
 		if not okFire then
+			local key = (bestPrompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown) and bestPrompt.KeyboardKeyCode or Enum.KeyCode.E
 			pcall(function()
-				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+				VirtualInputManager:SendKeyEvent(true, key, false, game)
 				task.wait(0.08)
-				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+				VirtualInputManager:SendKeyEvent(false, key, false, game)
 			end)
 		end
 	end
@@ -2025,7 +2026,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม (หน้า 2)",
+	Text = "เมนูเสริม v6 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -3042,7 +3043,7 @@ make("TextLabel", {
 	Size = UDim2.fromScale(1, 1),
 	FontFace = ThaiUI.Font.Title,
 	TextColor3 = Color.Ivory,
-	Text = "➜",
+	Text = ">>",
 }, iconHolder)
 
 local tileHoverScale = make("UIScale", { Name = "HoverScale", Scale = 1 }, iconHolder)

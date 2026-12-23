@@ -161,7 +161,7 @@ suwana-helper-hub/
 ### Option B — Single-File Bundle (`dist/SuwanaHelperHub.lua`)
 Run [dist/SuwanaHelperHub.lua](dist/SuwanaHelperHub.lua) directly on the client, or load via GitHub Raw URL:
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/MatTew-png/suwana-helper-hub/main/dist/SuwanaHelperHub.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/MatTew-png/suwana-helper-hub/main/dist/SuwanaHelperHub.lua?t=" .. os.time()))()
 ```
 
 ---

@@ -351,10 +351,11 @@ function AutoFishing:triggerNearestBuyerPrompt(origin: Vector3)
 			end
 		end)
 		if not okFire then
+			local key = (bestPrompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown) and bestPrompt.KeyboardKeyCode or Enum.KeyCode.E
 			pcall(function()
-				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+				VirtualInputManager:SendKeyEvent(true, key, false, game)
 				task.wait(0.08)
-				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+				VirtualInputManager:SendKeyEvent(false, key, false, game)
 			end)
 		end
 	end
