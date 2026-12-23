@@ -1754,59 +1754,71 @@ function AutoFishing.findReelElements()
 	for _, desc in ipairs(fg:GetDescendants()) do
 		if desc:IsA("GuiObject") and desc.Visible then
 			local sz = desc.AbsoluteSize
-			if sz.Y >= 100 and sz.X >= 18 and sz.X <= 90 then
-				local zone, fish = nil, nil
-				local bestFishScore = -1
-
-				for _, sub in ipairs(desc:GetDescendants()) do
-					if sub:IsA("GuiObject") and sub.Visible then
-						local ssz = sub.AbsoluteSize
-						local lname = string.lower(sub.Name)
-						local c = sub.BackgroundColor3
-						local isGreen = (c.G > c.R + 0.06) and (c.G > 0.30) and sub.BackgroundTransparency < 0.9
-						local nameIsZone = (string.find(lname, "zone") ~= nil) or (string.find(lname, "catch") ~= nil) or (string.find(lname, "green") ~= nil)
-						if (isGreen or nameIsZone) and ssz.Y >= 20 and ssz.Y < sz.Y * 0.85 and ssz.X >= sz.X * 0.4 then
-							if not zone or ssz.Y > zone.AbsoluteSize.Y then
-								zone = sub
-							end
+			if sz.Y >= 100 and sz.X >= 18 and sz.X <= 95 then
+				local candidates = {}
+				for _, child in ipairs(desc:GetChildren()) do
+					if child:IsA("GuiObject") and child.Visible then
+						local csz = child.AbsoluteSize
+						if csz.Y >= 8 and csz.Y < sz.Y * 0.90 and csz.X >= 8 then
+							table.insert(candidates, child)
 						end
 					end
 				end
 
-				if zone then
-					for _, sub in ipairs(desc:GetDescendants()) do
-						if sub:IsA("GuiObject") and sub.Visible and sub ~= zone and not sub:IsDescendantOf(zone) then
-							local ssz = sub.AbsoluteSize
-							if ssz.Y >= 6 and ssz.Y <= sz.Y * 0.30 and ssz.X >= 6 then
-								local lname = string.lower(sub.Name)
-								local score = 0
-								if string.find(lname, "fish") or string.find(lname, "target") or string.find(lname, "marker") then
-									score += 100
-								end
-								if sub:IsA("ImageLabel") then
-									score += 40
-								elseif sub:IsA("TextLabel") and (sub.Text ~= "") then
-									score += 35
-								else
-									local c = sub.BackgroundColor3
-									if sub.BackgroundTransparency < 0.8 and c.R > 0.7 and c.G > 0.7 and c.B > 0.7 then
-										score += 25
+				if #candidates >= 2 then
+					local zone, fish = nil, nil
+					local bestZoneScore, bestFishScore = -1, -1
+
+					for _, child in ipairs(candidates) do
+						local csz = child.AbsoluteSize
+						local lname = string.lower(child.Name)
+						local zScore = 0
+						if string.find(lname, "zone") or string.find(lname, "catch") or string.find(lname, "bar") or string.find(lname, "green") then
+							zScore += 80
+						end
+						if csz.Y >= sz.Y * 0.14 and csz.Y <= sz.Y * 0.85 and csz.X >= sz.X * 0.45 then
+							zScore += 40 + (csz.Y / sz.Y) * 30
+						end
+						if zScore > bestZoneScore then
+							bestZoneScore = zScore
+							zone = child
+						end
+					end
+
+					if zone then
+						for _, child in ipairs(candidates) do
+							if child ~= zone then
+								local csz = child.AbsoluteSize
+								if csz.Y <= sz.Y * 0.32 and csz.Y < zone.AbsoluteSize.Y * 0.95 then
+									local lname = string.lower(child.Name)
+									local fScore = 10
+									if string.find(lname, "fish") or string.find(lname, "target") or string.find(lname, "marker") or string.find(lname, "icon") then
+										fScore += 100
+									end
+									if child:IsA("ImageLabel") or child:FindFirstChildWhichIsA("ImageLabel") then
+										fScore += 45
+									elseif child:IsA("TextLabel") or child:FindFirstChildWhichIsA("TextLabel") then
+										fScore += 35
+									end
+									local aspect = csz.X / math.max(1, csz.Y)
+									if aspect >= 0.45 and aspect <= 2.2 then
+										fScore += 20
+									end
+									if fScore > bestFishScore then
+										bestFishScore = fScore
+										fish = child
 									end
 								end
-								if score > bestFishScore then
-									bestFishScore = score
-									fish = sub
-								end
 							end
 						end
 					end
-				end
 
-				if zone and fish and desc.AbsolutePosition.X < bestTrackX then
-					bestTrackX = desc.AbsolutePosition.X
-					bestTrack = desc
-					bestZone = zone
-					bestFish = fish
+					if zone and fish and desc.AbsolutePosition.X < bestTrackX then
+						bestTrackX = desc.AbsolutePosition.X
+						bestTrack = desc
+						bestZone = zone
+						bestFish = fish
+					end
 				end
 			end
 		end
@@ -1815,12 +1827,12 @@ function AutoFishing.findReelElements()
 end
 
 function AutoFishing.playReelMinigame()
-	AutoFishing.setStatus("กำลังดึงปลา (PD Lock)...")
 	local startAt = os.clock()
 	local prevFishN, prevZoneN = nil, nil
 	local smoothFishV, smoothZoneV = 0, 0
 	local prevTime = startAt
 	local trackObj, zoneBar, fishMarker = nil, nil, nil
+	local lockedReported = false
 
 	while running and FISH_CFG.ENABLED and AutoFishing.bridge.state == "reel" do
 		if (os.clock() - startAt) > FISH_CFG.REEL_TIMEOUT then
@@ -1830,6 +1842,7 @@ function AutoFishing.playReelMinigame()
 			trackObj, zoneBar, fishMarker = AutoFishing.findReelElements()
 			prevFishN, prevZoneN = nil, nil
 			smoothFishV, smoothZoneV = 0, 0
+			lockedReported = false
 		end
 
 		local now = os.clock()
@@ -1837,15 +1850,20 @@ function AutoFishing.playReelMinigame()
 		prevTime = now
 
 		if trackObj and zoneBar and fishMarker and zoneBar.Visible and fishMarker.Visible and trackObj.AbsoluteSize.Y > 40 then
+			if not lockedReported then
+				lockedReported = true
+				AutoFishing.setStatus("กำลังดึงปลา (ล็อกโซน ✓)")
+			end
+
 			local trackTop = trackObj.AbsolutePosition.Y
 			local trackH = trackObj.AbsoluteSize.Y
 			local zoneN = (zoneBar.AbsolutePosition.Y + zoneBar.AbsoluteSize.Y * 0.5 - trackTop) / trackH
 			local fishN = (fishMarker.AbsolutePosition.Y + fishMarker.AbsoluteSize.Y * 0.5 - trackTop) / trackH
 
-			local alpha = 1 - math.exp(-dt * 20)
+			local alpha = 1 - math.exp(-dt * 38)
 			if prevFishN ~= nil and prevZoneN ~= nil then
-				local rawFishV = math.clamp((fishN - prevFishN) / dt, -4, 4)
-				local rawZoneV = math.clamp((zoneN - prevZoneN) / dt, -4, 4)
+				local rawFishV = math.clamp((fishN - prevFishN) / dt, -4.5, 4.5)
+				local rawZoneV = math.clamp((zoneN - prevZoneN) / dt, -4.5, 4.5)
 				smoothFishV = smoothFishV + (rawFishV - smoothFishV) * alpha
 				smoothZoneV = smoothZoneV + (rawZoneV - smoothZoneV) * alpha
 			end
@@ -1853,23 +1871,24 @@ function AutoFishing.playReelMinigame()
 			prevZoneN = zoneN
 
 			local halfZoneN = (zoneBar.AbsoluteSize.Y * 0.5) / trackH
-			local minCenter = halfZoneN + 0.01
-			local maxCenter = 1 - halfZoneN - 0.01
-			local targetN = math.clamp(fishN + smoothFishV * 0.08, minCenter, maxCenter)
+			local minCenter = halfZoneN + 0.008
+			local maxCenter = 1 - halfZoneN - 0.008
+			local targetN = math.clamp(fishN + smoothFishV * 0.055, minCenter, maxCenter)
 
-			local brakingN = zoneN + smoothZoneV * 0.22 + (smoothZoneV * math.abs(smoothZoneV)) * 0.14
+			local brakingN = zoneN + smoothZoneV * 0.14 + (smoothZoneV * math.abs(smoothZoneV)) * 0.095
 			local err = brakingN - targetN
 
 			if fishN <= minCenter + 0.015 then
 				AutoFishing.setMouseHeld(true)
-			elseif fishN >= maxCenter - 0.015 and zoneN >= maxCenter - 0.03 and smoothZoneV >= -0.05 then
+			elseif fishN >= maxCenter - 0.015 and zoneN >= maxCenter - 0.04 and smoothZoneV >= -0.15 then
 				AutoFishing.setMouseHeld(false)
-			elseif err > 0.008 then
+			elseif err > 0.005 then
 				AutoFishing.setMouseHeld(true)
-			elseif err < -0.008 then
+			elseif err < -0.005 then
 				AutoFishing.setMouseHeld(false)
 			end
 		else
+			AutoFishing.setStatus("กำลังดึงปลา (Fallback ⚠)")
 			AutoFishing.setMouseHeld(not AutoFishing.bridge.inZone)
 		end
 		RunService.RenderStepped:Wait()
@@ -2069,7 +2088,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v6.1 (หน้า 2)",
+	Text = "เมนูเสริม v6.2 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
