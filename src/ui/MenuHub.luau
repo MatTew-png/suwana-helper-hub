@@ -1,0 +1,541 @@
+--!strict
+--[[
+	MenuHub UI Module
+	Mounts a single "หน้าถัดไป" tile into slot #18 of MainMenu (6x3 grid)
+	and manages the tabbed ThaiUI modal window for pluggable helper modules.
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+
+local MenuHub = {}
+MenuHub.__index = MenuHub
+
+local function make(className: string, props: { [string]: any }, parent: Instance?): any
+	local obj = Instance.new(className)
+	for k, v in pairs(props) do
+		(obj :: any)[k] = v
+	end
+	if parent then
+		obj.Parent = parent
+	end
+	return obj
+end
+
+function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey: Enum.KeyCode? }?)
+	local opts = options or {}
+	local menuKey = opts.menuKey or "nextpage"
+	local menuTitle = opts.menuTitle or "หน้าถัดไป"
+	local toggleKey = if opts.toggleKey ~= nil then opts.toggleKey else Enum.KeyCode.F6
+
+	local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+	local ThaiUI = require(ReplicatedStorage:WaitForChild("ThaiUI") :: ModuleScript) :: any
+	local Color = ThaiUI.Color
+
+	local MenuCommand = LocalPlayer:WaitForChild("MenuCommand", 10) :: BindableEvent?
+	local MainMenuGui = PlayerGui:WaitForChild("MainMenu")
+	local MenuGrid = MainMenuGui:WaitForChild("DrawerFade")
+		:WaitForChild("Drawer")
+		:WaitForChild("Grid")
+
+	-- Clean up any legacy or previous hub tiles/GUIs
+	for _, oldTileName in ipairs({ "Item_autoconsume", "Item_oreesp", "Item_" .. menuKey }) do
+		local t = MenuGrid:FindFirstChild(oldTileName)
+		if t then
+			t:Destroy()
+		end
+	end
+	for _, oldGuiName in ipairs({ "AutoConsumeGui", "OreEspGui", "SuwanaHelperGui" }) do
+		local g = PlayerGui:FindFirstChild(oldGuiName)
+		if g then
+			g:Destroy()
+		end
+	end
+
+	local gui = make("ScreenGui", {
+		Name = "SuwanaHelperGui",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		DisplayOrder = 55,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	})
+
+	local backdrop = make("TextButton", {
+		Name = "Backdrop",
+		Text = "",
+		AutoButtonColor = false,
+		BackgroundColor3 = Color.WoodBlack,
+		BackgroundTransparency = 0.45,
+		BorderSizePixel = 0,
+		Size = UDim2.fromScale(1, 1),
+		Visible = false,
+		ZIndex = 1,
+	}, gui)
+
+	local panel = make("Frame", {
+		Name = "MainPanel",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(344, 460),
+		BackgroundColor3 = Color.WoodDeep,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 2,
+	}, gui)
+	make("UICorner", { CornerRadius = UDim.new(0, 14) }, panel)
+	ThaiUI.stroke(panel, Color.Gold, 2)
+	make("UIGradient", {
+		Rotation = 90,
+		Color = ColorSequence.new(Color.WoodDark, Color.WoodBlack),
+	}, panel)
+
+	local header = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 40),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+	}, panel)
+
+	make("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(14, 0),
+		Size = UDim2.new(1, -54, 1, 0),
+		FontFace = ThaiUI.Font.Title,
+		Text = "เมนูเสริม (หน้า 2)",
+		TextSize = 18,
+		TextColor3 = Color.GoldBright,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
+	}, header)
+
+	local closeBtn = make("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -10, 0.5, 0),
+		Size = UDim2.fromOffset(28, 28),
+		BackgroundColor3 = Color.Oxblood,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "✕",
+		TextSize = 14,
+		TextColor3 = Color.Ivory,
+		ZIndex = 4,
+	}, header)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, closeBtn)
+	ThaiUI.stroke(closeBtn, Color.Gold, 1, 0.5)
+
+	local divider = make("Frame", {
+		Position = UDim2.fromOffset(14, 40),
+		Size = UDim2.new(1, -28, 0, 1),
+		BackgroundColor3 = Color.Gold,
+		BackgroundTransparency = 0.55,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, panel)
+	make("UIGradient", {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.5, 0),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+	}, divider)
+
+	local tabBar = make("Frame", {
+		Position = UDim2.fromOffset(14, 48),
+		Size = UDim2.new(1, -28, 0, 34),
+		BackgroundColor3 = Color.WoodBlack,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, panel)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, tabBar)
+	make("UIPadding", {
+		PaddingTop = UDim.new(0, 3),
+		PaddingBottom = UDim.new(0, 3),
+		PaddingLeft = UDim.new(0, 3),
+		PaddingRight = UDim.new(0, 3),
+	}, tabBar)
+	make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 4),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, tabBar)
+
+	local tabRoot = make("Frame", {
+		Position = UDim2.fromOffset(0, 88),
+		Size = UDim2.new(1, 0, 1, -112),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+	}, panel)
+
+	make("TextLabel", {
+		Position = UDim2.new(0, 0, 1, -22),
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundTransparency = 1,
+		FontFace = ThaiUI.Font.Body,
+		Text = "เปิดจากเมนู ☰ → หน้าถัดไป หรือกด F6",
+		TextSize = 11,
+		TextColor3 = Color.IvoryDim,
+		ZIndex = 3,
+	}, panel)
+
+	-- Slot #18 tile in MainMenu (matching v2 minimalist white glyph style)
+	local menuTile = make("TextButton", {
+		Name = "Item_" .. menuKey,
+		Text = "",
+		AutoButtonColor = false,
+		ZIndex = 3,
+		LayoutOrder = 99,
+		BackgroundColor3 = Color.WoodDark,
+	}, MenuGrid)
+	make("UICorner", { CornerRadius = UDim.new(0, 12) }, menuTile)
+	local tileStroke = ThaiUI.stroke(menuTile, Color.Gold, 1, 0.55)
+	tileStroke:SetAttribute("ThaiUI_Skinned", true)
+
+	local iconHolder = make("Frame", {
+		ZIndex = 4,
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 9),
+		Size = UDim2.fromOffset(44, 44),
+	}, menuTile)
+
+	make("TextLabel", {
+		BackgroundTransparency = 1,
+		TextSize = 28,
+		ZIndex = 5,
+		Size = UDim2.fromScale(1, 1),
+		FontFace = ThaiUI.Font.Title,
+		TextColor3 = Color.Ivory,
+		Text = "➜",
+	}, iconHolder)
+
+	local tileHoverScale = make("UIScale", { Name = "HoverScale", Scale = 1 }, iconHolder)
+
+	local tileLabel = make("TextLabel", {
+		BackgroundTransparency = 1,
+		TextSize = 13,
+		TextWrapped = true,
+		TextScaled = true,
+		ZIndex = 4,
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -5),
+		Size = UDim2.new(1, -8, 0, 30),
+		Text = menuTitle,
+		FontFace = ThaiUI.Font.BodyBold,
+		TextColor3 = Color.Ivory,
+		TextYAlignment = Enum.TextYAlignment.Center,
+	}, menuTile)
+	make("UITextSizeConstraint", { MaxTextSize = 13, MinTextSize = 9 }, tileLabel)
+
+	local tileBadge = make("TextLabel", {
+		Name = "StatusBadge",
+		Text = "",
+		TextSize = 9,
+		Visible = false,
+		ZIndex = 8,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -3, 0, 3),
+		Size = UDim2.fromOffset(30, 15),
+		BackgroundColor3 = Color.Jade,
+		TextColor3 = Color.Ivory,
+		FontFace = ThaiUI.Font.BodyBold,
+	}, menuTile)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, tileBadge)
+
+	local self = setmetatable({
+		gui = gui,
+		panel = panel,
+		backdrop = backdrop,
+		tabBar = tabBar,
+		tabRoot = tabRoot,
+		menuTile = menuTile,
+		tileBadge = tileBadge,
+		thaiUI = ThaiUI,
+		playerGui = PlayerGui,
+		menuKey = menuKey,
+		tabs = {} :: { [string]: any },
+		tabOrder = {} :: { string },
+		refreshers = {} :: { () -> () },
+		activeCountProviders = {} :: { () -> boolean },
+		cleanupCallbacks = {} :: { () -> () },
+		connections = {} :: { RBXScriptConnection },
+		destroyed = false,
+	}, MenuHub)
+
+	local hoverTweenInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+	table.insert(self.connections, menuTile.MouseEnter:Connect(function()
+		tileStroke.Transparency = 0.25
+		TweenService:Create(tileHoverScale, hoverTweenInfo, { Scale = 1.12 }):Play()
+	end))
+	table.insert(self.connections, menuTile.MouseLeave:Connect(function()
+		tileStroke.Transparency = 0.55
+		TweenService:Create(tileHoverScale, hoverTweenInfo, { Scale = 1 }):Play()
+	end))
+
+	table.insert(self.connections, menuTile.Activated:Connect(function()
+		if MenuCommand then
+			MenuCommand:Fire(menuKey)
+		else
+			self:setOpen(not self.panel.Visible)
+		end
+	end))
+
+	if MenuCommand then
+		table.insert(self.connections, MenuCommand.Event:Connect(function(cmd)
+			if cmd == menuKey then
+				self:setOpen(not self.panel.Visible)
+			end
+		end))
+	end
+
+	table.insert(self.connections, closeBtn.Activated:Connect(function()
+		self:setOpen(false)
+	end))
+	table.insert(self.connections, backdrop.Activated:Connect(function()
+		self:setOpen(false)
+	end))
+
+	if toggleKey then
+		table.insert(self.connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+			if gameProcessed or UserInputService:GetFocusedTextBox() then
+				return
+			end
+			if input.KeyCode == toggleKey then
+				self:setOpen(not self.panel.Visible)
+			end
+		end))
+	end
+
+	table.insert(self.connections, gui.Destroying:Connect(function()
+		self:destroy()
+	end))
+
+	return self
+end
+
+function MenuHub:getUIHelpers()
+	local Color = self.thaiUI.Color
+	local ThaiUI = self.thaiUI
+	local conns = self.connections
+
+	return {
+		makeStepperRow = function(
+			parent: Instance,
+			order: number,
+			labelText: string,
+			unit: string,
+			minV: number,
+			maxV: number,
+			step: number,
+			getVal: () -> number,
+			setVal: (number) -> (),
+			onChange: (() -> ())?
+		)
+			local row = make("Frame", {
+				LayoutOrder = order,
+				Size = UDim2.new(1, 0, 0, 34),
+				BackgroundColor3 = Color.Wood,
+				BorderSizePixel = 0,
+			}, parent)
+			make("UICorner", { CornerRadius = UDim.new(0, 8) }, row)
+			ThaiUI.stroke(row, Color.WoodLine, 1, 0.35)
+
+			make("TextLabel", {
+				BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(10, 0),
+				Size = UDim2.new(1, -130, 1, 0),
+				FontFace = ThaiUI.Font.Body,
+				Text = labelText,
+				TextSize = 13,
+				TextColor3 = Color.Ivory,
+				TextXAlignment = Enum.TextXAlignment.Left,
+			}, row)
+
+			local minusBtn = make("TextButton", {
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -86, 0.5, 0),
+				Size = UDim2.fromOffset(26, 24),
+				BackgroundColor3 = Color.WoodLight,
+				BorderSizePixel = 0,
+				FontFace = ThaiUI.Font.BodyBold,
+				Text = "-",
+				TextSize = 16,
+				TextColor3 = Color.Ivory,
+			}, row)
+			make("UICorner", { CornerRadius = UDim.new(0, 6) }, minusBtn)
+
+			local valLbl = make("TextLabel", {
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -36, 0.5, 0),
+				Size = UDim2.fromOffset(48, 24),
+				BackgroundTransparency = 1,
+				FontFace = ThaiUI.Font.Number,
+				Text = tostring(getVal()) .. unit,
+				TextSize = 13,
+				TextColor3 = Color.GoldBright,
+			}, row)
+
+			local plusBtn = make("TextButton", {
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -6, 0.5, 0),
+				Size = UDim2.fromOffset(26, 24),
+				BackgroundColor3 = Color.WoodLight,
+				BorderSizePixel = 0,
+				FontFace = ThaiUI.Font.BodyBold,
+				Text = "+",
+				TextSize = 16,
+				TextColor3 = Color.Ivory,
+			}, row)
+			make("UICorner", { CornerRadius = UDim.new(0, 6) }, plusBtn)
+
+			local function adjust(delta: number)
+				local nextVal = math.clamp(getVal() + delta, minV, maxV)
+				setVal(nextVal)
+				valLbl.Text = tostring(nextVal) .. unit
+				if onChange then
+					onChange()
+				end
+			end
+
+			table.insert(conns, minusBtn.Activated:Connect(function()
+				adjust(-step)
+			end))
+			table.insert(conns, plusBtn.Activated:Connect(function()
+				adjust(step)
+			end))
+			return valLbl
+		end,
+	}
+end
+
+function MenuHub:addTab(id: string, title: string, isEnabledProvider: (() -> boolean)?): Frame
+	local Color = self.thaiUI.Color
+	local order = #self.tabOrder + 1
+	table.insert(self.tabOrder, id)
+
+	local btn = make("TextButton", {
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundColor3 = Color.Wood,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = self.thaiUI.Font.BodyBold,
+		Text = title,
+		TextSize = 13,
+		TextColor3 = Color.Ivory,
+		ZIndex = 4,
+	}, self.tabBar)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, btn)
+	local st = self.thaiUI.stroke(btn, Color.Gold, 1, 1)
+
+	local page = make("Frame", {
+		Name = "Page_" .. id,
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Visible = false,
+		ZIndex = 3,
+	}, self.tabRoot)
+	make("UIPadding", {
+		PaddingTop = UDim.new(0, 10),
+		PaddingBottom = UDim.new(0, 10),
+		PaddingLeft = UDim.new(0, 14),
+		PaddingRight = UDim.new(0, 14),
+	}, page)
+	make("UIListLayout", {
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 8),
+	}, page)
+
+	self.tabs[id] = { btn = btn, stroke = st, page = page }
+	if isEnabledProvider then
+		table.insert(self.activeCountProviders, isEnabledProvider)
+	end
+
+	-- Rebalance tab widths equally
+	local count = #self.tabOrder
+	for _, tid in ipairs(self.tabOrder) do
+		self.tabs[tid].btn.Size = UDim2.new(1 / count, -2, 1, 0)
+	end
+
+	table.insert(self.connections, btn.Activated:Connect(function()
+		self:selectTab(id)
+	end))
+
+	return page
+end
+
+function MenuHub:registerRefresher(fn: () -> ())
+	table.insert(self.refreshers, fn)
+end
+
+function MenuHub:registerCleanup(fn: () -> ())
+	table.insert(self.cleanupCallbacks, fn)
+end
+
+function MenuHub:selectTab(id: string)
+	local Color = self.thaiUI.Color
+	for tid, t in pairs(self.tabs) do
+		local isSel = (tid == id)
+		t.page.Visible = isSel
+		t.btn.BackgroundColor3 = isSel and Color.WoodLight or Color.WoodBlack
+		t.btn.TextColor3 = isSel and Color.GoldBright or Color.IvoryDim
+		t.stroke.Transparency = isSel and 0.25 or 1
+	end
+end
+
+function MenuHub:refresh()
+	for _, fn in ipairs(self.refreshers) do
+		fn()
+	end
+	local activeCount = 0
+	for _, check in ipairs(self.activeCountProviders) do
+		if check() then
+			activeCount += 1
+		end
+	end
+	self.tileBadge.Visible = activeCount > 0
+	self.tileBadge.Text = activeCount .. " ON"
+end
+
+function MenuHub:setOpen(isOpen: boolean)
+	self.panel.Visible = isOpen
+	self.backdrop.Visible = isOpen
+	if isOpen then
+		self:refresh()
+	end
+end
+
+function MenuHub:mount(defaultTabId: string?)
+	self.gui.Parent = self.playerGui
+	local firstTab = defaultTabId or self.tabOrder[1]
+	if firstTab then
+		self:selectTab(firstTab)
+	end
+	self:refresh()
+end
+
+function MenuHub:destroy()
+	if self.destroyed then
+		return
+	end
+	self.destroyed = true
+	for _, conn in ipairs(self.connections) do
+		conn:Disconnect()
+	end
+	table.clear(self.connections)
+	for _, fn in ipairs(self.cleanupCallbacks) do
+		pcall(fn)
+	end
+	table.clear(self.cleanupCallbacks)
+	if self.menuTile and self.menuTile.Parent then
+		self.menuTile:Destroy()
+	end
+	if self.gui and self.gui.Parent then
+		self.gui:Destroy()
+	end
+end
+
+return MenuHub

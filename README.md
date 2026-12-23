@@ -1,0 +1,107 @@
+# Suwana Helper Hub (Roblox Luau)
+
+![Status](https://img.shields.io/badge/Status-Active-brightgreen) ![Language](https://img.shields.io/badge/Luau-Roblox-blue)
+
+Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume** (Hunger/Thirst management) and **OreESP** (Cave Ore Highlighting) under a single native `ThaiUI` tabbed window.
+
+---
+
+## Core Features
+
+1. **Native `MainMenu` Integration (`หน้าถัดไป` — Slot #18)**
+   - Fits directly into the final visible cell of the 6×3 `MainMenu` grid without overflow.
+   - Styled with `ReplicatedStorage.ThaiUI` tokens (`Color`, `Font`, `stroke`) and wired via `LocalPlayer.MenuCommand` + `F6` hotkey.
+   - Shows live active-feature count badge (`1 ON` / `2 ON`).
+2. **Modular `AutoConsume` (`src/modules/AutoConsume.luau`)**
+   - Tracks `LocalPlayer` attributes `Hunger` & `Thirst` (`0–100`) via `GetAttributeChangedSignal`.
+   - Automatically triggers `ThaiBag.Remotes.Action:FireServer("hot", 1)` (Food) and `("hot", 2)` (Water) when below configurable thresholds (`-5% / +5%`).
+   - Respects `FoodEatReadyAt` dish cooldown, eat/drink animation durations, alive check, and empty-slot backoff.
+3. **Modular `OreESP` (`src/modules/OreESP.luau`)**
+   - Tracks `MiningOre` models via `CollectionService` (`GetTagged`, `InstanceAdded`, `InstanceRemoved`) with zero `workspace:GetDescendants()` scanning.
+   - Reads all 10 ore definitions dynamically from `ReplicatedStorage.MiningSystem.OreConfig`.
+   - Uses a **26-Highlight distance-prioritized pool** to stay safely below Roblox's 31-Highlight engine cap while rendering `BillboardGui` labels for all matching ores in range.
+   - Supports through-walls toggle (`AlwaysOnTop` / `Occluded`), distance stepper (`50–400m`), quick presets (`All` / `Rare+` / `None`), and per-ore filtering.
+4. **Clean Lifecycle & Re-run Safety**
+   - All `Highlight` and `BillboardGui` instances live inside `SuwanaHelperGui` via `Adornee` (zero workspace pollution).
+   - Re-running cleans up legacy tiles/GUIs and cancels old connections/threads via `gui.Destroying`.
+
+---
+
+## Project Structure
+
+```text
+suwana-helper-hub/
+├── src/
+│   ├── init.client.luau          # Entrypoint wiring MenuHub + modules (StarterPlayerScripts)
+│   ├── ui/
+│   │   └── MenuHub.luau          # Slot #18 tile + pluggable tabbed ThaiUI modal
+│   └── modules/
+│       ├── AutoConsume.luau      # Hunger/Thirst monitor & hotbar auto-consume module
+│       └── OreESP.luau           # CollectionService Ore ESP with 26-Highlight pool
+├── dist/
+│   └── SuwanaHelperHub.lua       # Single-file standalone bundle (ready to run directly)
+├── .gitignore
+└── README.md
+```
+
+---
+
+## Module API Reference
+
+### `AutoConsume` (`src/modules/AutoConsume.luau`)
+| Function | Description |
+|---|---|
+| `AutoConsume.new(overrides?)` | Create instance with optional config overrides |
+| `:readPercent(attrName)` | Read `Hunger` or `Thirst` attribute safely clamped `0–100` |
+| `:getStatus()` | Return `{ hunger, thirst, isHungerLow, isThirstLow }` |
+| `:isFoodOnCooldown()` | Check `FoodEatReadyAt` against `workspace:GetServerTimeNow()` |
+| `:useSlot(slot)` | Fire `ThaiBag.Remotes.Action("hot", slot)` |
+| `:tryUseStat(...)` | Check threshold, cooldown, and empty-slot backoff before using |
+| `:evaluateAndConsume()` | Prioritize lower stat and consume without animation overlap |
+| `:setEnabled(bool)` / `:isEnabled()` | Toggle auto-consume and reset backoff when re-enabled |
+| `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
+| `:start()` / `:destroy()` | Start/stop attribute listeners and polling thread cleanly |
+
+### `OreESP` (`src/modules/OreESP.luau`)
+| Function | Description |
+|---|---|
+| `OreESP.new(parent, ThaiUI, overrides?)` | Initialize 26-Highlight pool and load `OreConfig` |
+| `:getOreColor(oreId)` | Resolve brightest cave-visible color (`Tiers` → `light` → `glint` → `vein`) |
+| `:isRareOre(oreId)` | Return `true` for non-common or tiered ores |
+| `:update()` | Sort nearby `MiningOre` nodes, assign top 26 highlights, update billboards |
+| `:clear()` | Disable all highlights and destroy active billboards |
+| `:selectPreset("all" \| "rare" \| "none")` | Apply quick ore filter preset |
+| `:setEnabled(bool)` / `:isEnabled()` | Toggle ESP state |
+| `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
+| `:start()` / `:destroy()` | Manage `CollectionService` listeners, loop thread, and cleanup |
+
+### `MenuHub` (`src/ui/MenuHub.luau`)
+| Function | Description |
+|---|---|
+| `MenuHub.new(options?)` | Mount Slot #18 tile in `MainMenu` and create `SuwanaHelperGui` |
+| `:addTab(id, title, isEnabledProvider?)` | Register a new tab page and auto-rebalance tab bar widths |
+| `:getUIHelpers()` | Return shared `ThaiUI` builders (`makeStepperRow`) |
+| `:selectTab(id)` / `:setOpen(bool)` | Switch active tab or open/close hub modal |
+| `:refresh()` / `:mount(defaultTabId?)` | Sync all module refreshers and active badge count |
+| `:destroy()` | Disconnect all signals and run registered module cleanups |
+
+---
+
+## Quick Start
+
+### Option A — Modular (Roblox Studio / Rojo)
+1. Place the `src/` folder inside `StarterPlayer/StarterPlayerScripts/SuwanaHelperHub` (with `init.client.luau` as the `LocalScript` and `ui/` + `modules/` as `ModuleScript` children).
+2. Press Play → open **`☰` → `หน้าถัดไป`** or press **`F6`**.
+
+### Option B — Single-File Bundle (`dist/SuwanaHelperHub.lua`)
+Run [dist/SuwanaHelperHub.lua](dist/SuwanaHelperHub.lua) directly on the client, or load via GitHub Raw URL:
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/MatTew-png/suwana-helper-hub/main/dist/SuwanaHelperHub.lua"))()
+```
+
+---
+
+## Tech Stack
+- **Language:** Luau (`--!strict` on modular source files)
+- **Services:** `Players`, `ReplicatedStorage`, `CollectionService`, `StarterGui`, `TweenService`, `UserInputService`
+- **Design System:** Native `ReplicatedStorage.ThaiUI`

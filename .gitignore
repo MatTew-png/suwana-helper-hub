@@ -1,0 +1,22 @@
+# Dependencies & Build
+node_modules/
+*.local
+
+# Roblox Studio temp & backups
+*.rbxlx.lock
+*.rbxl.lock
+*.bak
+
+# Secrets & Private
+.env
+*.key
+*.pem
+*.token
+credentials.json
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

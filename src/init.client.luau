@@ -1,0 +1,45 @@
+--!strict
+--[[
+	Suwana Helper Hub — Entrypoint (StarterPlayerScripts)
+	Wires modular AutoConsume + OreESP modules into the unified MenuHub ("หน้าถัดไป").
+]]
+
+local MenuHub = require(script.ui.MenuHub)
+local AutoConsume = require(script.modules.AutoConsume)
+local OreESP = require(script.modules.OreESP)
+
+local hub = MenuHub.new({
+	menuKey = "nextpage",
+	menuTitle = "หน้าถัดไป",
+	toggleKey = Enum.KeyCode.F6,
+})
+
+local uiHelpers = hub:getUIHelpers()
+local refreshAll = function()
+	hub:refresh()
+end
+
+-- 1) Mount AutoConsume (Tab 1)
+local autoConsume = AutoConsume.new()
+local autoPage = hub:addTab("auto", "🍚 ออโต้กิน", function()
+	return autoConsume:isEnabled()
+end)
+hub:registerRefresher(autoConsume:mountTab(autoPage, hub.thaiUI, uiHelpers, refreshAll))
+hub:registerCleanup(function()
+	autoConsume:destroy()
+end)
+
+-- 2) Mount OreESP (Tab 2)
+local oreEsp = OreESP.new(hub.gui, hub.thaiUI)
+local espPage = hub:addTab("esp", "💎 ส่องแร่", function()
+	return oreEsp:isEnabled()
+end)
+hub:registerRefresher(oreEsp:mountTab(espPage, hub.thaiUI, uiHelpers, refreshAll))
+hub:registerCleanup(function()
+	oreEsp:destroy()
+end)
+
+-- Start modules and display hub
+hub:mount("auto")
+autoConsume:start()
+oreEsp:start()
