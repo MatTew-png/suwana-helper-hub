@@ -1,14 +1,15 @@
 --!strict
 --[[
-	AutoFishing Module (ตกปลา + ขายปลาออโต้)
+	AutoFishing Module v6.4 (ตกปลา + ขายปลาออโต้)
 	- Configurable Hotbar rod slot (default Slot 3 for FishingRod_Naga)
 	- Set Fishing Spot (CFrame: position + facing direction) & Set Sell Spot (CFrame)
 	- Uses FishingAnimator.Bridge live state ("idle"/"charging"/"waiting"/"bite"/"reel"/"catching")
-	- 60 FPS PD-controller tracks PlayerGui.FishingGui green catch zone vs fish marker
-	- Monitors ThaiBag.Remotes.Sync for bag-full detection, walks to Sell Spot,
-	  sells all fish via FishBuyer.Trade ("SellAll"), and returns to Fishing Spot.
+	- Unobstructed viewport click selection + immediate bite-to-reel handoff
+	- Multi-FishingGui structural detector + live motion watchdog + dual-regime adaptive PD reel controller
+	- Natural UI-driven fish selling (HoldDuration-aware E/F prompt -> click "ขายปลาทั้งหมด" -> click confirm -> click "✕", zero Escape key)
 ]]
 
+local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local PathfindingService = game:GetService("PathfindingService")
@@ -79,6 +80,24 @@ local function smoothFace(hrp: BasePart, lookVec: Vector3, duration: number)
 	end
 end
 
+local function isEffectivelyVisible(obj: GuiObject): boolean
+	local cur: Instance? = obj
+	while cur and cur ~= PlayerGui do
+		if cur:IsA("ScreenGui") then
+			if not cur.Enabled then
+				return false
+			end
+			break
+		elseif cur:IsA("GuiObject") then
+			if not cur.Visible then
+				return false
+			end
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
 function AutoFishing.new(overrides: { [string]: any }?)
 	local cfg = table.clone(DEFAULT_CONFIG) :: any
 	if overrides then
@@ -120,9 +139,15 @@ function AutoFishing.new(overrides: { [string]: any }?)
 		bagUsed = 0,
 		bagCap = tonumber(LocalPlayer:GetAttribute("BagSlots")) or 20,
 		fishInBag = 0,
+		hasBagSynced = false,
 		lastBuyerData = nil :: any,
 		lastBuyerAt = 0,
 		mouseHeld = false,
+		lastClickX = 320,
+		lastClickY = 320,
+		cursorX = 320,
+		cursorY = 320,
+		uiClickOffsetY = 0,
 		statusText = "ปิดอยู่ (ตั้งจุดตกและจุดขายก่อน)",
 		running = false,
 		connections = {} :: { RBXScriptConnection },
@@ -156,16 +181,52 @@ function AutoFishing:getCharParts(): (Model?, Humanoid?, BasePart?)
 	return char, hum, hrp
 end
 
+function AutoFishing:getSafeClickPoint(): (number, number)
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local candidates = {
+		{ 0.26, 0.42 },
+		{ 0.20, 0.30 },
+		{ 0.38, 0.26 },
+		{ 0.50, 0.24 },
+		{ 0.16, 0.52 },
+	}
+	for _, pt in ipairs(candidates) do
+		local x = math.floor(vp.X * pt[1])
+		local y = math.floor(vp.Y * pt[2])
+		local blocked = false
+		local okHits, hits = pcall(function()
+			return PlayerGui:GetGuiObjectsAtPosition(x, y)
+		end)
+		if okHits and type(hits) == "table" then
+			for _, obj in ipairs(hits) do
+				if obj:IsA("GuiObject") and isEffectivelyVisible(obj) and (obj:IsA("GuiButton") or obj.Active) then
+					blocked = true
+					break
+				end
+			end
+		end
+		if not blocked then
+			return x, y
+		end
+	end
+	return math.floor(vp.X * 0.26), math.floor(vp.Y * 0.42)
+end
+
 function AutoFishing:setMouseHeld(isDown: boolean)
 	if self.mouseHeld == isDown then
 		return
 	end
 	self.mouseHeld = isDown
 
-	local cam = workspace.CurrentCamera
-	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-	local x = math.floor(vp.X * 0.25)
-	local y = math.floor(vp.Y * 0.45)
+	if isDown then
+		local x, y = self:getSafeClickPoint()
+		self.lastClickX = x
+		self.lastClickY = y
+	end
+
+	local x = self.lastClickX
+	local y = self.lastClickY
 
 	local ok = pcall(function()
 		VirtualInputManager:SendMouseButtonEvent(x, y, 0, isDown, game, 1)
@@ -182,8 +243,51 @@ end
 
 function AutoFishing:clickOnce()
 	self:setMouseHeld(true)
-	task.wait(0.07)
+	task.wait(randRange(0.06, 0.085))
 	self:setMouseHeld(false)
+end
+
+function AutoFishing:clickGuiButton(btn: GuiObject, extraOffsetY: number?): boolean
+	if not btn or not btn.Parent or not isEffectivelyVisible(btn) then
+		return false
+	end
+	local insetY = 0
+	local screenGui = btn:FindFirstAncestorWhichIsA("ScreenGui")
+	if screenGui and not screenGui.IgnoreGuiInset then
+		local okInset, topLeft = pcall(function()
+			return GuiService:GetGuiInset()
+		end)
+		if okInset and typeof(topLeft) == "Vector2" then
+			insetY = topLeft.Y
+		end
+	end
+
+	local tx = math.floor(btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5 + randRange(-4, 4))
+	local ty = math.floor(btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5 + insetY + (extraOffsetY or 0) + randRange(-2, 2))
+
+	-- Smooth cursor glide so UI hover/press feels natural
+	local sx, sy = self.cursorX, self.cursorY
+	local steps = 6
+	for i = 1, steps do
+		local a = i / steps
+		local eased = a * a * (3 - 2 * a)
+		local mx = math.floor(sx + (tx - sx) * eased)
+		local my = math.floor(sy + (ty - sy) * eased)
+		pcall(function()
+			VirtualInputManager:SendMouseMoveEvent(mx, my, game)
+		end)
+		RunService.RenderStepped:Wait()
+	end
+	self.cursorX = tx
+	self.cursorY = ty
+	task.wait(randRange(0.04, 0.08))
+
+	local okClick = pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, true, game, 1)
+		task.wait(randRange(0.05, 0.08))
+		VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, false, game, 1)
+	end)
+	return okClick
 end
 
 function AutoFishing:isHoldingRod(): boolean
@@ -271,36 +375,7 @@ function AutoFishing:walkToPoint(targetPos: Vector3, arriveRadius: number, statu
 	end
 
 	self:setStatus(statusLabel)
-	local path = PathfindingService:CreatePath({
-		AgentRadius = 2.8,
-		AgentHeight = 5.5,
-		AgentCanJump = true,
-		WaypointSpacing = 4,
-	})
-	local ok = pcall(function()
-		path:ComputeAsync(hrp.Position, targetPos)
-	end)
-
-	local waypoints: { PathWaypoint }? = if ok and path.Status == Enum.PathStatus.Success then path:GetWaypoints() else nil
-	if not waypoints or #waypoints < 2 then
-		-- Direct MoveTo fallback for short open distances
-		hum:MoveTo(targetPos)
-		local t0 = os.clock()
-		while self.running and (os.clock() - t0) < 8 do
-			_, hum, hrp = self:getCharParts()
-			if not hum or not hrp then
-				return false
-			end
-			if (hrp.Position - targetPos).Magnitude <= arriveRadius then
-				hum:MoveTo(hrp.Position)
-				return true
-			end
-			task.wait(0.15)
-		end
-		return (hrp.Position - targetPos).Magnitude <= arriveRadius + 2
-	end
-
-	for i = 2, #waypoints do
+	for attempt = 1, 2 do
 		if not self.running then
 			return false
 		end
@@ -313,24 +388,108 @@ function AutoFishing:walkToPoint(targetPos: Vector3, arriveRadius: number, statu
 			return true
 		end
 
-		local wp = waypoints[i]
-		if wp.Action == Enum.PathWaypointAction.Jump and hum.FloorMaterial ~= Enum.Material.Air then
-			hum.Jump = true
-		end
-		hum:MoveTo(wp.Position)
+		local path = PathfindingService:CreatePath({
+			AgentRadius = 2.8,
+			AgentHeight = 5.5,
+			AgentCanJump = true,
+			WaypointSpacing = 4,
+		})
+		local ok = pcall(function()
+			path:ComputeAsync(hrp.Position, targetPos)
+		end)
 
-		local wpStart = os.clock()
-		while self.running and (os.clock() - wpStart) < 4 do
-			_, hum, hrp = self:getCharParts()
-			if not hum or not hrp then
-				return false
+		local waypoints: { PathWaypoint }? = if ok and path.Status == Enum.PathStatus.Success then path:GetWaypoints() else nil
+		if not waypoints or #waypoints < 2 then
+			hum:MoveTo(targetPos)
+			local t0 = os.clock()
+			local lastCheckAt = t0
+			local lastPos = hrp.Position
+			while self.running and (os.clock() - t0) < 8 do
+				_, hum, hrp = self:getCharParts()
+				if not hum or not hrp then
+					return false
+				end
+				if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+					hum:MoveTo(hrp.Position)
+					return true
+				end
+				if (os.clock() - lastCheckAt) >= 0.85 then
+					local moved = Vector3.new(hrp.Position.X - lastPos.X, 0, hrp.Position.Z - lastPos.Z).Magnitude
+					if moved < 0.6 and hum.FloorMaterial ~= Enum.Material.Air then
+						hum.Jump = true
+						local sideSign = if attempt == 1 then 4 else -4
+						local side = hrp.CFrame.RightVector * sideSign
+						hum:MoveTo(hrp.Position + side)
+						task.wait(0.32)
+						hum:MoveTo(targetPos)
+					end
+					lastPos = hrp.Position
+					lastCheckAt = os.clock()
+				end
+				task.wait(0.12)
 			end
-			local dx = wp.Position.X - hrp.Position.X
-			local dz = wp.Position.Z - hrp.Position.Z
-			if math.sqrt(dx * dx + dz * dz) <= 3.5 then
-				break
+		else
+			local stuckRepath = false
+			for i = 2, #waypoints do
+				if not self.running then
+					return false
+				end
+				_, hum, hrp = self:getCharParts()
+				if not hum or not hrp then
+					return false
+				end
+				if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+					hum:MoveTo(hrp.Position)
+					return true
+				end
+
+				local wp = waypoints[i]
+				if wp.Action == Enum.PathWaypointAction.Jump and hum.FloorMaterial ~= Enum.Material.Air then
+					hum.Jump = true
+				end
+				hum:MoveTo(wp.Position)
+
+				local wpStart = os.clock()
+				local lastCheckAt = wpStart
+				local lastPos = hrp.Position
+				while self.running and (os.clock() - wpStart) < 3.6 do
+					_, hum, hrp = self:getCharParts()
+					if not hum or not hrp then
+						return false
+					end
+					local dx = wp.Position.X - hrp.Position.X
+					local dz = wp.Position.Z - hrp.Position.Z
+					if math.sqrt(dx * dx + dz * dz) <= 3.5 then
+						break
+					end
+					if (os.clock() - lastCheckAt) >= 0.85 then
+						local moved = Vector3.new(hrp.Position.X - lastPos.X, 0, hrp.Position.Z - lastPos.Z).Magnitude
+						if moved < 0.55 then
+							if hum.FloorMaterial ~= Enum.Material.Air then
+								hum.Jump = true
+							end
+							local sideSign = if (i % 2 == 0) then 3.5 else -3.5
+							local side = hrp.CFrame.RightVector * sideSign
+							hum:MoveTo(hrp.Position + side)
+							task.wait(0.3)
+							stuckRepath = true
+							break
+						end
+						lastPos = hrp.Position
+						lastCheckAt = os.clock()
+					end
+					task.wait(0.1)
+				end
+				if stuckRepath then
+					break
+				end
 			end
-			task.wait(0.1)
+		end
+
+		_, hum, hrp = self:getCharParts()
+		if hum and hrp and (hrp.Position - targetPos).Magnitude <= arriveRadius + 2.5 then
+			hum:MoveTo(hrp.Position)
+			return true
 		end
 	end
 
@@ -342,9 +501,9 @@ function AutoFishing:walkToPoint(targetPos: Vector3, arriveRadius: number, statu
 	return false
 end
 
-function AutoFishing:triggerNearestBuyerPrompt(origin: Vector3)
+function AutoFishing:findNearestBuyerPrompt(origin: Vector3): ProximityPrompt?
 	local bestPrompt: ProximityPrompt? = nil
-	local bestDist = self.buyerConfig.MaxDistance + 6
+	local bestDist = self.buyerConfig.MaxDistance + 8
 	for _, inst in ipairs(workspace:GetDescendants()) do
 		if inst:IsA("ProximityPrompt") and inst.Enabled then
 			local parent = inst.Parent
@@ -367,29 +526,64 @@ function AutoFishing:triggerNearestBuyerPrompt(origin: Vector3)
 			end
 		end
 	end
+	return bestPrompt
+end
 
-	if bestPrompt then
-		local okFire = pcall(function()
-			local fn = (getfenv() :: any).fireproximityprompt
-			if type(fn) == "function" then
-				fn(bestPrompt)
-			else
-				error("no fireproximityprompt")
-			end
+function AutoFishing:triggerNearestBuyerPrompt(origin: Vector3, allowDirectFire: boolean): boolean
+	local bestPrompt = self:findNearestBuyerPrompt(origin)
+	if not bestPrompt then
+		return false
+	end
+
+	-- Prefer natural key press/hold (respecting HoldDuration) so the prompt ring animates naturally
+	if not allowDirectFire then
+		local key = if bestPrompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown then bestPrompt.KeyboardKeyCode else Enum.KeyCode.E
+		local holdTime = math.max(0.14, (bestPrompt.HoldDuration or 0) + 0.22)
+		local okKey = pcall(function()
+			VirtualInputManager:SendKeyEvent(true, key, false, game)
+			task.wait(holdTime)
+			VirtualInputManager:SendKeyEvent(false, key, false, game)
 		end)
-		if not okFire then
-			local key = (bestPrompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown) and bestPrompt.KeyboardKeyCode or Enum.KeyCode.E
-			pcall(function()
-				VirtualInputManager:SendKeyEvent(true, key, false, game)
-				task.wait(0.08)
-				VirtualInputManager:SendKeyEvent(false, key, false, game)
-			end)
+		if okKey then
+			return true
 		end
 	end
+
+	-- Fallback: fireproximityprompt if available, else extended key hold
+	local okFire = pcall(function()
+		local fn = (getfenv() :: any).fireproximityprompt
+		if type(fn) == "function" then
+			fn(bestPrompt)
+		else
+			error("no fireproximityprompt")
+		end
+	end)
+	if not okFire then
+		local key = if bestPrompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown then bestPrompt.KeyboardKeyCode else Enum.KeyCode.E
+		local holdTime = math.max(0.18, (bestPrompt.HoldDuration or 0) + 0.35)
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, key, false, game)
+			task.wait(holdTime)
+			VirtualInputManager:SendKeyEvent(false, key, false, game)
+		end)
+	end
+	return true
+end
+
+function AutoFishing:findBuyerButton(buyerGui: ScreenGui, matcher: (TextButton) -> boolean): TextButton?
+	for _, desc in ipairs(buyerGui:GetDescendants()) do
+		if desc:IsA("TextButton") and isEffectivelyVisible(desc) and matcher(desc) then
+			return desc
+		end
+	end
+	return nil
 end
 
 function AutoFishing:sellAllFishNow(): boolean
 	self:setMouseHeld(false)
+	if self.onRequestClosePanel then
+		self.onRequestClosePanel()
+	end
 	local dest = self:getSellDestination()
 	if not dest then
 		self:setStatus("ยังไม่ได้ตั้งจุดขายปลา (และไม่พบ NPC)")
@@ -410,139 +604,247 @@ function AutoFishing:sellAllFishNow(): boolean
 	end
 
 	-- Natural brief pause before interacting with the Fish Buyer NPC
-	task.wait(randRange(0.35, 0.55))
+	task.wait(randRange(0.30, 0.50))
 	self:setStatus("เปิดหน้าร้านรับซื้อปลา...")
+
+	local buyerGui = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
 	local prevOpenAt = self.lastBuyerAt
-	if hrp then
-		self:triggerNearestBuyerPrompt(hrp.Position)
+
+	-- Try natural key press first, then fallback if FishBuyerGui didn't open
+	for attempt = 1, 2 do
+		if buyerGui and buyerGui.Enabled and self.lastBuyerAt > prevOpenAt then
+			break
+		end
+		if hrp then
+			self:triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
+		end
+		local t0 = os.clock()
+		while (os.clock() - t0) < 1.35 do
+			buyerGui = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
+			if (buyerGui and buyerGui.Enabled) or self.lastBuyerAt > prevOpenAt then
+				break
+			end
+			task.wait(0.06)
+		end
 	end
 
-	-- Wait for FishBuyer.Open payload + smooth UI open animation
-	local t0 = os.clock()
-	while (os.clock() - t0) < 1.5 and self.lastBuyerAt == prevOpenAt do
-		task.wait(0.08)
+	-- Let FishBuyerGui open animation settle naturally
+	task.wait(randRange(0.45, 0.68))
+	buyerGui = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
+
+	local soldViaUI = false
+	if buyerGui and buyerGui.Enabled then
+		local sellAllBtn = self:findBuyerButton(buyerGui, function(b)
+			return b.Active and string.find(b.Text, "ขายปลาทั้งหมด", 1, true) ~= nil
+		end)
+
+		if sellAllBtn then
+			self:setStatus("กดปุ่มขายปลาทั้งหมด...")
+			local confirmBtn: TextButton? = nil
+
+			-- Self-calibrating click: try current offset, retry with GuiInset.Y if confirm dialog didn't open
+			local offsetsToTry = { self.uiClickOffsetY }
+			local okInset, topLeft = pcall(function()
+				return GuiService:GetGuiInset()
+			end)
+			local insetY = if okInset and typeof(topLeft) == "Vector2" then topLeft.Y else 36
+			if self.uiClickOffsetY == 0 then
+				table.insert(offsetsToTry, insetY)
+			else
+				table.insert(offsetsToTry, 0)
+			end
+
+			for _, offY in ipairs(offsetsToTry) do
+				self:clickGuiButton(sellAllBtn, offY)
+				local wt = os.clock()
+				while (os.clock() - wt) < 0.45 do
+					confirmBtn = self:findBuyerButton(buyerGui, function(b)
+						return b.Active and (string.find(b.Text, "ขาย ·", 1, true) ~= nil or b.Text == "ขายทั้งหมด")
+					end)
+					if confirmBtn then
+						self.uiClickOffsetY = offY
+						break
+					end
+					task.wait(0.05)
+				end
+				if confirmBtn then
+					break
+				end
+			end
+
+			if confirmBtn then
+				task.wait(randRange(0.32, 0.52))
+				self:setStatus("ยืนยันการขายปลา...")
+				self:clickGuiButton(confirmBtn, self.uiClickOffsetY)
+
+				-- Wait for FishBuyerClient's Trade call to finish & clear the fish list
+				local wt = os.clock()
+				while (os.clock() - wt) < 2.2 do
+					local stillActive = sellAllBtn.Parent ~= nil and sellAllBtn.Active
+					if not stillActive or not buyerGui.Enabled then
+						soldViaUI = true
+						break
+					end
+					task.wait(0.08)
+				end
+			end
+		end
 	end
-	task.wait(randRange(0.45, 0.7))
 
-	local payload: any = nil
-	if self.lastBuyerData and type(self.lastBuyerData.fish) == "table" and #self.lastBuyerData.fish > 0 then
-		payload = {
-			count = #self.lastBuyerData.fish,
-			total = tonumber(self.lastBuyerData.total) or 0,
-		}
-	else
-		payload = {
-			count = math.max(1, self.fishInBag),
-			total = 0,
-		}
+	-- Safety-net fallback only if UI flow didn't trigger the sale
+	if not soldViaUI then
+		local payload: any = nil
+		if self.lastBuyerData and type(self.lastBuyerData.fish) == "table" and #self.lastBuyerData.fish > 0 then
+			payload = {
+				count = #self.lastBuyerData.fish,
+				total = tonumber(self.lastBuyerData.total) or 0,
+			}
+		elseif self.fishInBag > 0 then
+			payload = {
+				count = self.fishInBag,
+				total = 0,
+			}
+		end
+
+		if payload then
+			self:setStatus(string.format("กำลังขายปลา %d ตัว...", payload.count))
+			local okInvoke, resOk, resMsg, _, earned = pcall(function()
+				return self.buyerTrade:InvokeServer("SellAll", payload)
+			end)
+			if okInvoke and resOk == true then
+				if tonumber(earned) and tonumber(earned) > 0 then
+					self:setStatus(string.format("ขายสำเร็จ +%d เหรียญ", math.floor(tonumber(earned) or 0)))
+				end
+			elseif okInvoke and type(resMsg) == "string" and #resMsg > 0 then
+				self:setStatus("ขายปลา: " .. resMsg)
+			end
+		end
 	end
 
-	self:setStatus(string.format("กำลังขายปลา %d ตัว...", payload.count))
-	pcall(function()
-		self.buyerTrade:InvokeServer("SellAll", payload)
-	end)
-
-	-- Let sell toast & coin animation play cleanly before closing UI
-	task.wait(randRange(0.6, 0.85))
-	pcall(function()
-		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Escape, false, game)
-		task.wait(0.07)
-		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Escape, false, game)
-	end)
+	-- Let sell toast & coin animation play cleanly, then close via UI "✕" button (never Escape!)
+	task.wait(randRange(0.60, 0.85))
+	buyerGui = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
+	if buyerGui and buyerGui.Enabled then
+		local closeBtn = self:findBuyerButton(buyerGui, function(b)
+			return b.Text == "✕" or b.Text == "×" or b.Text == "X"
+		end)
+		if closeBtn then
+			self:clickGuiButton(closeBtn, self.uiClickOffsetY)
+			local wt = os.clock()
+			while (os.clock() - wt) < 0.55 and buyerGui.Enabled do
+				task.wait(0.05)
+			end
+		end
+		if buyerGui.Enabled then
+			local dim = buyerGui:FindFirstChild("Dim")
+			if dim and dim:IsA("GuiObject") then
+				self:clickGuiButton(dim, self.uiClickOffsetY)
+				task.wait(0.25)
+			end
+		end
+	end
 
 	-- Request fresh bag sync and pause naturally before walking back
 	self.bagAction:FireServer("ready")
-	task.wait(randRange(0.45, 0.65))
+	task.wait(randRange(0.45, 0.68))
 	self:setStatus("ขายปลาเรียบร้อย → เดินกลับจุดตกปลา")
 	return true
 end
 
--- Locate vertical catch track, zone bar (any color: green/brown/amber), and fish marker inside PlayerGui.FishingGui
-function AutoFishing:findReelElements(): (GuiObject?, GuiObject?, GuiObject?)
-	local fg = PlayerGui:FindFirstChild("FishingGui")
-	if not fg then
-		return nil, nil, nil
-	end
-
+-- Locate vertical catch track, zone bar (any color: green/brown/amber), and fish marker across all FishingGui instances
+function AutoFishing:findReelElements(blacklist: { [Instance]: boolean }?): (GuiObject?, GuiObject?, GuiObject?)
 	local bestTrack: GuiObject? = nil
 	local bestZone: GuiObject? = nil
 	local bestFish: GuiObject? = nil
 	local bestTrackX = math.huge
 
-	for _, desc in ipairs(fg:GetDescendants()) do
-		if desc:IsA("GuiObject") and desc.Visible then
-			local sz = desc.AbsoluteSize
-			-- Left catch track is tall & wider than the thin right-side progress bar (~10-14px)
-			if sz.Y >= 100 and sz.X >= 18 and sz.X <= 95 then
-				-- Collect direct visible movable children first (color-independent: handles green AND brown/orange out-of-zone states)
-				local candidates: { GuiObject } = {}
-				for _, child in ipairs(desc:GetChildren()) do
-					if child:IsA("GuiObject") and child.Visible then
-						local csz = child.AbsoluteSize
-						if csz.Y >= 8 and csz.Y < sz.Y * 0.90 and csz.X >= 8 then
-							table.insert(candidates, child)
-						end
-					end
-				end
-
-				if #candidates >= 2 then
-					local zone: GuiObject? = nil
-					local fish: GuiObject? = nil
-					local bestZoneScore = -1
-					local bestFishScore = -1
-
-					for _, child in ipairs(candidates) do
-						local csz = child.AbsoluteSize
-						local lname = string.lower(child.Name)
-						local zScore = 0
-						if string.find(lname, "zone") or string.find(lname, "catch") or string.find(lname, "bar") or string.find(lname, "green") then
-							zScore += 80
-						end
-						-- Zone bar is tall (>= 14% of track) and spans most of the track width
-						if csz.Y >= sz.Y * 0.14 and csz.Y <= sz.Y * 0.85 and csz.X >= sz.X * 0.45 then
-							zScore += 40 + (csz.Y / sz.Y) * 30
-						end
-						if zScore > bestZoneScore then
-							bestZoneScore = zScore
-							zone = child
-						end
-					end
-
-					if zone then
-						for _, child in ipairs(candidates) do
-							if child ~= zone then
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name == "FishingGui" and gui.Enabled then
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if desc:IsA("GuiObject") and isEffectivelyVisible(desc) then
+					local sz = desc.AbsoluteSize
+					-- Left catch track is tall, vertical, and wider than the thin progress bar
+					if sz.Y >= 90 and sz.X >= 14 and sz.X <= 135 and sz.Y >= sz.X * 2.1 then
+						local candidates: { GuiObject } = {}
+						for _, child in ipairs(desc:GetChildren()) do
+							if child:IsA("GuiObject") and child.Visible then
 								local csz = child.AbsoluteSize
-								if csz.Y <= sz.Y * 0.32 and csz.Y < zone.AbsoluteSize.Y * 0.95 then
-									local lname = string.lower(child.Name)
-									local fScore = 10
-									if string.find(lname, "fish") or string.find(lname, "target") or string.find(lname, "marker") or string.find(lname, "icon") then
-										fScore += 100
-									end
-									if child:IsA("ImageLabel") or child:FindFirstChildWhichIsA("ImageLabel") then
-										fScore += 45
-									elseif child:IsA("TextLabel") or child:FindFirstChildWhichIsA("TextLabel") then
-										fScore += 35
-									end
-									-- Prefer smaller square-ish fish icon over decorative bars
-									local aspect = csz.X / math.max(1, csz.Y)
-									if aspect >= 0.45 and aspect <= 2.2 then
-										fScore += 20
-									end
-									if fScore > bestFishScore then
-										bestFishScore = fScore
-										fish = child
+								if csz.Y >= 8 and csz.Y < sz.Y * 0.92 and csz.X >= 8 then
+									table.insert(candidates, child)
+								end
+							end
+						end
+						-- If direct children didn't yield both movable parts, check shallow descendants
+						if #candidates < 2 then
+							for _, child in ipairs(desc:GetDescendants()) do
+								if child:IsA("GuiObject") and isEffectivelyVisible(child) then
+									local csz = child.AbsoluteSize
+									if csz.Y >= 8 and csz.Y < sz.Y * 0.92 and csz.X >= 8 and csz.X <= sz.X * 1.15 then
+										table.insert(candidates, child)
 									end
 								end
 							end
 						end
-					end
 
-					-- Prefer leftmost valid track (catch track sits left of progress bar)
-					if zone and fish and desc.AbsolutePosition.X < bestTrackX then
-						bestTrackX = desc.AbsolutePosition.X
-						bestTrack = desc
-						bestZone = zone
-						bestFish = fish
+						if #candidates >= 2 then
+							local zone: GuiObject? = nil
+							local fish: GuiObject? = nil
+							local bestZoneScore = -1
+							local bestFishScore = -1
+
+							for _, child in ipairs(candidates) do
+								if not (blacklist and blacklist[child]) then
+									local csz = child.AbsoluteSize
+									local lname = string.lower(child.Name)
+									local zScore = 0
+									if string.find(lname, "zone") or string.find(lname, "catch") or string.find(lname, "bar") or string.find(lname, "green") or string.find(lname, "slider") then
+										zScore += 80
+									end
+									if csz.Y >= sz.Y * 0.12 and csz.Y <= sz.Y * 0.85 and csz.X >= sz.X * 0.40 then
+										zScore += 45 + (csz.Y / sz.Y) * 28
+									end
+									if zScore > bestZoneScore then
+										bestZoneScore = zScore
+										zone = child
+									end
+								end
+							end
+
+							if zone and bestZoneScore >= 40 then
+								for _, child in ipairs(candidates) do
+									if child ~= zone and not child:IsDescendantOf(zone) and not zone:IsDescendantOf(child) and not (blacklist and blacklist[child]) then
+										local csz = child.AbsoluteSize
+										if csz.Y <= sz.Y * 0.34 and csz.Y < zone.AbsoluteSize.Y * 0.96 then
+											local lname = string.lower(child.Name)
+											local fScore = 10
+											if string.find(lname, "fish") or string.find(lname, "target") or string.find(lname, "marker") or string.find(lname, "icon") or string.find(lname, "bobber") then
+												fScore += 100
+											end
+											if child:IsA("ImageLabel") or child:FindFirstChildWhichIsA("ImageLabel") then
+												fScore += 45
+											elseif child:IsA("TextLabel") or child:FindFirstChildWhichIsA("TextLabel") then
+												fScore += 35
+											end
+											local aspect = csz.X / math.max(1, csz.Y)
+											if aspect >= 0.40 and aspect <= 2.3 then
+												fScore += 25
+											end
+											if fScore > bestFishScore then
+												bestFishScore = fScore
+												fish = child
+											end
+										end
+									end
+								end
+							end
+
+							if zone and fish and desc.AbsolutePosition.X < bestTrackX then
+								bestTrackX = desc.AbsolutePosition.X
+								bestTrack = desc
+								bestZone = zone
+								bestFish = fish
+							end
+						end
 					end
 				end
 			end
@@ -560,48 +862,89 @@ function AutoFishing:playReelMinigame()
 	local smoothZoneV = 0
 	local prevTime = startAt
 	local lastToggleAt = 0
-	local nextMinHold = 0.1
+	local nextMinHold = 0.08
 	local trackObj: GuiObject? = nil
 	local zoneBar: GuiObject? = nil
 	local fishMarker: GuiObject? = nil
 	local lockedReported = false
+	local blacklist: { [Instance]: boolean } = {}
+	local lockStartAt = 0
+	local minZoneY, maxZoneY = math.huge, -math.huge
+	local minFishY, maxFishY = math.huge, -math.huge
+	local outOfZoneSec = 0
+	local fallbackOutSince = 0
+	local fallbackDir = true
 
 	while self.running and self.config.ENABLED and self.bridge.state == "reel" do
-		if (os.clock() - startAt) > self.config.REEL_TIMEOUT then
+		local now = os.clock()
+		if (now - startAt) > self.config.REEL_TIMEOUT then
 			break
 		end
 
 		if not trackObj or not trackObj.Parent or not zoneBar or not zoneBar.Parent or not fishMarker or not fishMarker.Parent then
-			trackObj, zoneBar, fishMarker = self:findReelElements()
+			trackObj, zoneBar, fishMarker = self:findReelElements(blacklist)
 			prevFishN = nil
 			prevZoneN = nil
 			smoothFishV = 0
 			smoothZoneV = 0
 			lockedReported = false
+			lockStartAt = now
+			minZoneY, maxZoneY = math.huge, -math.huge
+			minFishY, maxFishY = math.huge, -math.huge
+			outOfZoneSec = 0
 		end
 
-		local now = os.clock()
 		local dt = math.clamp(now - prevTime, 0.004, 0.05)
 		prevTime = now
 
-		if trackObj and zoneBar and fishMarker and zoneBar.Visible and fishMarker.Visible and trackObj.AbsoluteSize.Y > 40 then
+		if trackObj and zoneBar and fishMarker and isEffectivelyVisible(zoneBar) and isEffectivelyVisible(fishMarker) and trackObj.AbsoluteSize.Y > 40 then
 			if not lockedReported then
 				lockedReported = true
-				self:setStatus("กำลังดึงปลา (ล็อกโซนสมูท ✓)")
+				self:setStatus("กำลังดึงปลา (ล็อกโซน ✓)")
+			end
+
+			local zY = zoneBar.AbsolutePosition.Y
+			local fY = fishMarker.AbsolutePosition.Y
+			if zY < minZoneY then minZoneY = zY end
+			if zY > maxZoneY then maxZoneY = zY end
+			if fY < minFishY then minFishY = fY end
+			if fY > maxFishY then maxFishY = fY end
+
+			if self.bridge.inZone then
+				outOfZoneSec = 0
+			else
+				outOfZoneSec += dt
+			end
+
+			-- Live Motion Watchdog: detect if we accidentally locked onto a static decorative GUI element
+			local lockAge = now - lockStartAt
+			if (lockAge > 0.85 and (maxZoneY - minZoneY) < 1.5) or (outOfZoneSec > 1.0 and (maxFishY - minFishY) < 1.0) then
+				if (maxZoneY - minZoneY) < 1.5 then
+					blacklist[zoneBar] = true
+				end
+				if (maxFishY - minFishY) < 1.0 then
+					blacklist[fishMarker] = true
+				end
+				trackObj = nil
+				zoneBar = nil
+				fishMarker = nil
+				lockedReported = false
+				RunService.RenderStepped:Wait()
+				continue
 			end
 
 			local trackTop = trackObj.AbsolutePosition.Y
 			local trackH = trackObj.AbsoluteSize.Y
 
 			-- Normalized [0 = top, 1 = bottom] coordinates
-			local zoneN = (zoneBar.AbsolutePosition.Y + zoneBar.AbsoluteSize.Y * 0.5 - trackTop) / trackH
-			local fishN = (fishMarker.AbsolutePosition.Y + fishMarker.AbsoluteSize.Y * 0.5 - trackTop) / trackH
+			local zoneN = (zY + zoneBar.AbsoluteSize.Y * 0.5 - trackTop) / trackH
+			local fishN = (fY + fishMarker.AbsoluteSize.Y * 0.5 - trackTop) / trackH
 
-			-- Smooth velocity filter (~32ms time constant)
-			local alpha = 1 - math.exp(-dt * 32)
+			-- Crisp velocity filter (~28ms time constant)
+			local alpha = 1 - math.exp(-dt * 36)
 			if prevFishN ~= nil and prevZoneN ~= nil then
-				local rawFishV = math.clamp((fishN - prevFishN) / dt, -4.5, 4.5)
-				local rawZoneV = math.clamp((zoneN - prevZoneN) / dt, -4.5, 4.5)
+				local rawFishV = math.clamp((fishN - prevFishN) / dt, -5.0, 5.0)
+				local rawZoneV = math.clamp((zoneN - prevZoneN) / dt, -5.0, 5.0)
 				smoothFishV = smoothFishV + (rawFishV - smoothFishV) * alpha
 				smoothZoneV = smoothZoneV + (rawZoneV - smoothZoneV) * alpha
 			end
@@ -611,39 +954,67 @@ function AutoFishing:playReelMinigame()
 			local halfZoneN = (zoneBar.AbsoluteSize.Y * 0.5) / trackH
 			local minCenter = halfZoneN + 0.01
 			local maxCenter = 1 - halfZoneN - 0.01
-			local targetN = math.clamp(fishN + smoothFishV * 0.05, minCenter, maxCenter)
 
-			-- Second-order braking curve with generous comfort deadband inside the green zone
-			local brakingN = zoneN + smoothZoneV * 0.14 + (smoothZoneV * math.abs(smoothZoneV)) * 0.09
-			local err = brakingN - targetN
-			local comfortBand = math.clamp(halfZoneN * 0.24, 0.025, 0.075)
-			local nearEscape = math.abs(fishN - zoneN) > (halfZoneN * 0.72)
+			-- Dual-regime control: crisp intercept when fish darts/escapes, relaxed smooth hover when calm inside zone
+			local distFromCenter = math.abs(fishN - zoneN)
+			local chasing = (not self.bridge.inZone) or (distFromCenter > halfZoneN * 0.52) or (math.abs(smoothFishV) > 0.30)
 
+			local targetN: number
+			local predZoneN: number
+			local deadband: number
+			if chasing then
+				targetN = math.clamp(fishN + smoothFishV * 0.075, minCenter, maxCenter)
+				predZoneN = zoneN + smoothZoneV * 0.11 + (smoothZoneV * math.abs(smoothZoneV)) * 0.06
+				deadband = math.clamp(halfZoneN * 0.10, 0.012, 0.032)
+			else
+				targetN = math.clamp(fishN + smoothFishV * 0.04, minCenter, maxCenter)
+				predZoneN = zoneN + smoothZoneV * 0.125 + (smoothZoneV * math.abs(smoothZoneV)) * 0.07
+				deadband = math.clamp(halfZoneN * 0.17, 0.020, 0.048)
+			end
+
+			local err = predZoneN - targetN
 			local desiredHold: boolean? = nil
-			if fishN <= minCenter + 0.015 then
+
+			if fishN <= minCenter + 0.018 then
 				desiredHold = true
-			elseif fishN >= maxCenter - 0.015 and zoneN >= maxCenter - 0.04 and smoothZoneV >= -0.15 then
+			elseif fishN >= maxCenter - 0.018 and zoneN >= maxCenter - 0.035 and smoothZoneV >= -0.08 then
 				desiredHold = false
-			elseif err > comfortBand then
+			elseif err > deadband then
 				desiredHold = true
-			elseif err < -comfortBand then
+			elseif err < -deadband then
 				desiredHold = false
 			end
 
-			-- Rate-limit press/release cadence to smooth human-paced taps (95-135ms normal, 45ms emergency)
 			if desiredHold ~= nil and desiredHold ~= self.mouseHeld then
-				local minGap = if nearEscape then 0.045 else nextMinHold
+				local minGap = if chasing then randRange(0.038, 0.055) else nextMinHold
 				if (now - lastToggleAt) >= minGap then
 					self:setMouseHeld(desiredHold)
 					lastToggleAt = now
-					nextMinHold = randRange(0.095, 0.135)
+					nextMinHold = randRange(0.075, 0.115)
 				end
 			end
 		else
-			self:setStatus("กำลังดึงปลา (Fallback ⚠)")
-			if (now - lastToggleAt) >= 0.12 then
-				self:setMouseHeld(not self.bridge.inZone)
-				lastToggleAt = now
+			-- Smart fallback if FishingGui structure ever couldn't be locked
+			self:setStatus("กำลังดึงปลา (โหมดสำรอง)")
+			if self.bridge.inZone then
+				fallbackOutSince = 0
+				-- Gentle hover feathering to keep bar floating inside zone
+				if (now - lastToggleAt) >= 0.105 then
+					self:setMouseHeld(not self.mouseHeld)
+					lastToggleAt = now
+				end
+			else
+				if fallbackOutSince == 0 then
+					fallbackOutSince = now
+					fallbackDir = not self.mouseHeld
+					self:setMouseHeld(fallbackDir)
+					lastToggleAt = now
+				elseif (now - fallbackOutSince) >= 0.45 then
+					fallbackDir = not fallbackDir
+					fallbackOutSince = now
+					self:setMouseHeld(fallbackDir)
+					lastToggleAt = now
+				end
 			end
 		end
 
@@ -651,6 +1022,25 @@ function AutoFishing:playReelMinigame()
 	end
 
 	self:setMouseHeld(false)
+end
+
+function AutoFishing:hookBiteAndReel()
+	self:setStatus("ปลากินเบ็ด! กดดึง...")
+	task.wait(randRange(0.14, 0.26))
+	self:clickOnce()
+
+	-- Direct immediate handoff to reel minigame (zero walk/equip delay that drops the bar)
+	local waitReelT0 = os.clock()
+	while self.running and self.config.ENABLED and (os.clock() - waitReelT0) < 1.0 do
+		if self.bridge.state == "reel" then
+			self:playReelMinigame()
+			task.wait(randRange(0.75, 1.15))
+			return
+		elseif self.bridge.state == "idle" and (os.clock() - waitReelT0) > 0.45 then
+			return
+		end
+		task.wait(0.02)
+	end
 end
 
 function AutoFishing:stepLoop()
@@ -668,10 +1058,16 @@ function AutoFishing:stepLoop()
 		return
 	end
 
-	-- 1) Check bag full -> sell fish
+	-- 1) Check bag full -> sell fish (guard against bag full of non-fish items)
 	if self:isBagFull() and self.bridge.state ~= "reel" then
-		self:sellAllFishNow()
-		return
+		if self.fishInBag > 0 or not self.hasBagSynced then
+			self:sellAllFishNow()
+			return
+		else
+			self:setStatus("กระเป๋าเต็มแต่ไม่มีปลาให้ขาย (เคลียร์ของก่อน)")
+			task.wait(2.0)
+			return
+		end
 	end
 
 	-- 2) Walk to FishingSpot if configured
@@ -691,7 +1087,7 @@ function AutoFishing:stepLoop()
 		local flatTgt = Vector3.new(targetLook.X, 0, targetLook.Z)
 		if flatCur.Magnitude > 0.01 and flatTgt.Magnitude > 0.01 and flatCur.Unit:Dot(flatTgt.Unit) < 0.96 then
 			smoothFace(hrp, flatTgt, 0.24)
-			task.wait(randRange(0.2, 0.35))
+			task.wait(randRange(0.18, 0.30))
 		end
 	end
 
@@ -711,12 +1107,9 @@ function AutoFishing:stepLoop()
 		return
 	end
 
-	-- 5) Handle bite with natural reaction delay (well inside 3s BiteWindow)
+	-- 5) Handle bite with direct immediate handoff to reel
 	if state == "bite" then
-		self:setStatus("ปลากินเบ็ด! กดดึง...")
-		task.wait(randRange(0.16, 0.30))
-		self:clickOnce()
-		task.wait(0.25)
+		self:hookBiteAndReel()
 		return
 	end
 
@@ -724,12 +1117,13 @@ function AutoFishing:stepLoop()
 	if not state or state == "idle" or state == "catching" then
 		if state == "catching" then
 			self:setStatus("จับปลาสำเร็จ!")
-			task.wait(randRange(0.85, 1.25))
+			task.wait(randRange(0.85, 1.20))
 			return
 		end
 
 		if self.onRequestClosePanel then
 			self.onRequestClosePanel()
+			task.wait(0.14)
 		end
 
 		local jitteredPower = self.config.CAST_POWER + randRange(-3, 3)
@@ -738,18 +1132,32 @@ function AutoFishing:stepLoop()
 		self:setMouseHeld(true)
 
 		local castT0 = os.clock()
+		local chargeStarted = false
 		while self.running and self.config.ENABLED and (os.clock() - castT0) < 1.5 do
+			local st = self.bridge.state
 			local p = tonumber(self.bridge.power) or 0
-			if self.bridge.state == "charging" and p >= targetPower then
+			if st == "charging" then
+				chargeStarted = true
+				if p >= targetPower then
+					break
+				end
+			elseif st == "waiting" or st == "bite" or st == "reel" then
+				chargeStarted = true
 				break
-			end
-			if self.bridge.state == "waiting" or self.bridge.state == "bite" or self.bridge.state == "reel" then
+			elseif (os.clock() - castT0) > 0.5 and not chargeStarted then
+				-- Click wasn't picked up (e.g. still on cooldown); release and retry cleanly
 				break
 			end
 			task.wait(0.03)
 		end
 		self:setMouseHeld(false)
-		task.wait(randRange(0.5, 0.7))
+
+		if not chargeStarted then
+			task.wait(0.45)
+			return
+		end
+
+		task.wait(randRange(0.45, 0.65))
 
 		-- Wait for bite
 		self:setStatus("รอปลากินเบ็ด...")
@@ -757,25 +1165,24 @@ function AutoFishing:stepLoop()
 		while self.running and self.config.ENABLED and (os.clock() - waitT0) < self.config.WAIT_BITE_TIMEOUT do
 			local s = self.bridge.state
 			if s == "bite" then
-				self:setStatus("ปลากินเบ็ด! กดดึง!")
-				task.wait(randRange(0.16, 0.30))
-				self:clickOnce()
-				task.wait(0.22)
-				break
+				self:hookBiteAndReel()
+				return
 			elseif s == "reel" then
-				break
+				self:playReelMinigame()
+				task.wait(randRange(0.75, 1.15))
+				return
 			elseif s == "idle" and (os.clock() - waitT0) > 1.8 then
 				-- Cast missed water or cancelled
 				break
 			end
-			task.wait(0.05)
+			task.wait(0.04)
 		end
 		return
 	end
 
 	-- Waiting / casting
 	self:setStatus("รอปลากินเบ็ด...")
-	task.wait(0.1)
+	task.wait(0.08)
 end
 
 function AutoFishing:setEnabled(nextState: boolean)
@@ -967,7 +1374,7 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 	return function()
 		local fTag = if self.fishingSpot then "✓" else "✗"
 		local sTag = if self.sellSpot then "✓" else "Auto"
-		bagLbl.Text = string.format("กระเป๋า %d/%d · เบ็ดช่อง %d · จุดตก:%s จุดขาย:%s", self.bagUsed, self.bagCap, self.config.ROD_SLOT, fTag, sTag)
+		bagLbl.Text = string.format("กระเป๋า %d/%d (ปลา %d) · ช่อง %d · ตก:%s ขาย:%s", self.bagUsed, self.bagCap, self.fishInBag, self.config.ROD_SLOT, fTag, sTag)
 		statusLbl.Text = self.statusText
 
 		if self.config.ENABLED then
@@ -1016,6 +1423,7 @@ function AutoFishing:start()
 			end
 			self.bagUsed = used
 			self.fishInBag = fishCount
+			self.hasBagSynced = true
 			if self.onChangeCallback then
 				self.onChangeCallback()
 			end
