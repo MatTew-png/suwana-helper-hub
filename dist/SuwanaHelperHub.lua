@@ -5,6 +5,7 @@
 		- src/modules/AutoConsume.luau
 		- src/modules/OreESP.luau
 		- src/modules/HorseStamina.luau
+		- src/modules/AutoMiner.luau
 		- src/ui/MenuHub.luau
 		- src/init.client.luau
 ]]
@@ -12,6 +13,7 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
+local PathfindingService = game:GetService("PathfindingService")
 local StarterGui = game:GetService("StarterGui")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
@@ -28,6 +30,8 @@ local BagAction = ReplicatedStorage:WaitForChild("ThaiBag")
 
 local MiningSystem = ReplicatedStorage:WaitForChild("MiningSystem")
 local OreConfig = require(MiningSystem:WaitForChild("OreConfig"))
+local PickaxeConfig = require(MiningSystem:WaitForChild("PickaxeConfig"))
+local SwingRequest = MiningSystem:WaitForChild("Remotes"):WaitForChild("SwingRequest")
 
 local MenuCommand = LocalPlayer:WaitForChild("MenuCommand", 10)
 local MainMenuGui = PlayerGui:WaitForChild("MainMenu")
@@ -71,6 +75,20 @@ local HORSE_CFG = {
 	TARGET_MULT = 10, -- 10 * 100 = 1,000 แรงม้า (เพดานของ HorseRideClient)
 	MIN_MULT = 5,
 	MAX_MULT = 10,
+}
+
+local MINER_CFG = {
+	ENABLED = false,
+	WALK_TO_ORE = true,
+	REGION_FILTER = "RedCliff", -- "RedCliff" | "Cave" | "All"
+	SEARCH_RADIUS = 180,
+	MAX_Y_DIFF = 26,
+	REACH_MARGIN = 0.5,
+	STAND_OFFSET = 2.6,
+	STUCK_CHECK_SEC = 0.65,
+	STUCK_MIN_MOVE = 1.15,
+	BLACKLIST_SEC = 30,
+	JUMP_COOLDOWN = 1.6,
 }
 
 local function make(className, props, parent)
@@ -533,7 +551,461 @@ function HorseStamina.clearAll()
 end
 
 -- =========================================================
--- [MODULE 4] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 18)
+-- [MODULE 4] AutoMiner — ออโต้ขุดผาแดง/ถ้ำหลัก (Smart Path กันติด)
+-- =========================================================
+local AutoMiner = {}
+AutoMiner.trackedNodes = {}
+AutoMiner.blacklist = {}
+AutoMiner.statusText = "ปิดอยู่"
+AutoMiner.lastSwingAt = 0
+AutoMiner.lastJumpAt = 0
+local MINER_ANGLES = { 0, 45, 90, 135, 180, 225, 270, 315 }
+
+function AutoMiner.setStatus(text)
+	if AutoMiner.statusText ~= text then
+		AutoMiner.statusText = text
+		if refreshUI then
+			refreshUI()
+		end
+	end
+end
+
+function AutoMiner.getCharParts()
+	local char = LocalPlayer.Character
+	if not char then
+		return nil, nil, nil
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if not hum or not hrp or hum.Health <= 0 then
+		return nil, nil, nil
+	end
+	return char, hum, hrp
+end
+
+function AutoMiner.getHeldPickaxe()
+	local char = LocalPlayer.Character
+	if not char then
+		return nil, 0
+	end
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("Tool") and (child:GetAttribute("IsPickaxe") or child.Name == "Pickaxe") then
+			return child, PickaxeConfig.LevelOfTool(child.Name) or 1
+		end
+	end
+	return nil, 0
+end
+
+function AutoMiner.distToNode(node, pos)
+	local cf, size = node:GetBoundingBox()
+	local lp = cf:PointToObjectSpace(pos)
+	local half = size / 2
+	local clamped = Vector3.new(
+		math.clamp(lp.X, -half.X, half.X),
+		math.clamp(lp.Y, -half.Y, half.Y),
+		math.clamp(lp.Z, -half.Z, half.Z)
+	)
+	return (lp - clamped).Magnitude, cf.Position, size
+end
+
+function AutoMiner.getSwingReach()
+	local reach = (OreConfig.Settings and OreConfig.Settings.SwingReach) or 7
+	return math.max(3, reach - MINER_CFG.REACH_MARGIN)
+end
+
+function AutoMiner.isNodeMineable(node, pickLv)
+	if not node:IsA("Model") or not node.Parent or not node:IsDescendantOf(workspace) then
+		return false
+	end
+	local exp = AutoMiner.blacklist[node]
+	if exp then
+		if os.clock() < exp then
+			return false
+		end
+		AutoMiner.blacklist[node] = nil
+	end
+	local oreId = node:GetAttribute("OreId")
+	if type(oreId) ~= "string" then
+		return false
+	end
+	local info = OreConfig.Ores[oreId]
+	if not info then
+		return false
+	end
+	if MINER_CFG.REGION_FILTER ~= "All" then
+		if (info.region or "Cave") ~= MINER_CFG.REGION_FILTER then
+			return false
+		end
+	end
+	if info.minPickaxe and pickLv < info.minPickaxe then
+		return false
+	end
+	return true
+end
+
+function AutoMiner.findStandPoint(node, origin, char)
+	local _, center, size = AutoMiner.distToNode(node, origin)
+	local halfXZ = math.max(size.X, size.Z) * 0.5
+	local maxReach = AutoMiner.getSwingReach()
+	local ringRadius = math.clamp(halfXZ + MINER_CFG.STAND_OFFSET, 3.2, maxReach - 0.6)
+
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = { char, node }
+
+	local bestPt = nil
+	local bestScore = math.huge
+	for _, deg in ipairs(MINER_ANGLES) do
+		local rad = math.rad(deg)
+		local ox = math.cos(rad) * ringRadius
+		local oz = math.sin(rad) * ringRadius
+		local top = Vector3.new(center.X + ox, center.Y + math.max(4, size.Y * 0.5 + 2.5), center.Z + oz)
+		local floorHit = workspace:Raycast(top, Vector3.new(0, -18, 0), rp)
+		if floorHit and floorHit.Normal.Y >= 0.65 then
+			local standPos = floorHit.Position + Vector3.new(0, 2.5, 0)
+			if AutoMiner.distToNode(node, standPos) <= maxReach then
+				local headHit = workspace:Raycast(floorHit.Position + Vector3.new(0, 0.5, 0), Vector3.new(0, 5.2, 0), rp)
+				if not headHit then
+					local score = (standPos - origin).Magnitude + math.abs(standPos.Y - origin.Y) * 1.4
+					if score < bestScore then
+						bestScore = score
+						bestPt = floorHit.Position
+					end
+				end
+			end
+		end
+	end
+	return bestPt
+end
+
+function AutoMiner.hasClearLine(fromPos, toPos, char, node)
+	if math.abs(toPos.Y - fromPos.Y) > 3.2 then
+		return false
+	end
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = { char, node }
+	local dir = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+	if dir.Magnitude < 0.5 then
+		return true
+	end
+	return workspace:Raycast(fromPos + Vector3.new(0, 0.5, 0), dir, rp) == nil
+end
+
+function AutoMiner.computeSmartPath(fromPos, toPos)
+	local walkPath = PathfindingService:CreatePath({
+		AgentRadius = 3.2,
+		AgentHeight = 5.5,
+		AgentCanJump = false,
+		AgentCanClimb = false,
+		WaypointSpacing = 4,
+		Costs = { Water = 20 },
+	})
+	local ok = pcall(function()
+		walkPath:ComputeAsync(fromPos, toPos)
+	end)
+	if ok and walkPath.Status == Enum.PathStatus.Success then
+		return walkPath:GetWaypoints()
+	end
+
+	local jumpPath = PathfindingService:CreatePath({
+		AgentRadius = 2.6,
+		AgentHeight = 5.5,
+		AgentCanJump = true,
+		AgentCanClimb = false,
+		WaypointSpacing = 4,
+		Costs = { Water = 20 },
+	})
+	local ok2 = pcall(function()
+		jumpPath:ComputeAsync(fromPos, toPos)
+	end)
+	if ok2 and jumpPath.Status == Enum.PathStatus.Success then
+		return jumpPath:GetWaypoints()
+	end
+	return nil
+end
+
+function AutoMiner.sidestepUnstuck(char, hum, hrp)
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = { char }
+
+	local cf = hrp.CFrame
+	local dirs = {
+		cf.RightVector,
+		-cf.RightVector,
+		-cf.LookVector,
+		(cf.RightVector - cf.LookVector).Unit,
+		(-cf.RightVector - cf.LookVector).Unit,
+	}
+	local bestDir = -cf.LookVector
+	local bestClear = 0
+	for _, d in ipairs(dirs) do
+		local flat = Vector3.new(d.X, 0, d.Z)
+		if flat.Magnitude > 0.01 then
+			flat = flat.Unit
+			local hit = workspace:Raycast(hrp.Position, flat * 5.5, rp)
+			local clearDist = hit and hit.Distance or 5.5
+			if clearDist > bestClear then
+				bestClear = clearDist
+				bestDir = flat
+			end
+		end
+	end
+	hum:MoveTo(hrp.Position + bestDir * math.min(3.5, math.max(2, bestClear - 1)))
+	task.wait(0.35)
+end
+
+function AutoMiner.findNearestCandidate(origin, pickLv, maxDist)
+	local bestNode = nil
+	local bestScore = math.huge
+	for inst in pairs(AutoMiner.trackedNodes) do
+		if AutoMiner.isNodeMineable(inst, pickLv) then
+			local dist, center = AutoMiner.distToNode(inst, origin)
+			local dy = math.abs(center.Y - origin.Y)
+			if dist <= maxDist and dy <= MINER_CFG.MAX_Y_DIFF then
+				local score = dist + dy * 1.5
+				if score < bestScore then
+					bestScore = score
+					bestNode = inst
+				end
+			end
+		end
+	end
+	return bestNode
+end
+
+function AutoMiner.faceNode(hrp, node)
+	local _, center = AutoMiner.distToNode(node, hrp.Position)
+	local lookTarget = Vector3.new(center.X, hrp.Position.Y, center.Z)
+	if (lookTarget - hrp.Position).Magnitude > 0.3 then
+		hrp.CFrame = CFrame.lookAt(hrp.Position, lookTarget)
+	end
+end
+
+function AutoMiner.mineNodeInReach(node)
+	local oreId = node:GetAttribute("OreId")
+	local info = type(oreId) == "string" and OreConfig.Ores[oreId] or nil
+	local oreName = (info and info.name) or tostring(oreId)
+	local mineTime = (info and info.mineTime) or (OreConfig.Settings and OreConfig.Settings.AirSwingTime) or 1.0
+
+	AutoMiner.setStatus("กำลังขุด: " .. oreName)
+	while running and MINER_CFG.ENABLED do
+		local _, hum, hrp = AutoMiner.getCharParts()
+		local tool, lv = AutoMiner.getHeldPickaxe()
+		if not hum or not hrp or not tool then
+			return
+		end
+		if not AutoMiner.isNodeMineable(node, lv) then
+			return
+		end
+		if AutoMiner.distToNode(node, hrp.Position) > AutoMiner.getSwingReach() + 0.4 then
+			return
+		end
+		hum:MoveTo(hrp.Position)
+		AutoMiner.faceNode(hrp, node)
+
+		local now = os.clock()
+		local waitLeft = (AutoMiner.lastSwingAt + mineTime + 0.05) - now
+		if waitLeft <= 0 then
+			AutoMiner.lastSwingAt = now
+			SwingRequest:FireServer(node)
+			task.wait(0.08)
+		else
+			task.wait(math.min(waitLeft, 0.15))
+		end
+	end
+end
+
+function AutoMiner.walkToNode(node)
+	local char, hum, hrp = AutoMiner.getCharParts()
+	if not char or not hum or not hrp then
+		return false
+	end
+	local standPos = AutoMiner.findStandPoint(node, hrp.Position, char)
+	if not standPos then
+		AutoMiner.blacklist[node] = os.clock() + MINER_CFG.BLACKLIST_SEC
+		return false
+	end
+
+	local oreId = node:GetAttribute("OreId")
+	local info = type(oreId) == "string" and OreConfig.Ores[oreId] or nil
+	AutoMiner.setStatus("กำลังเดินไป: " .. ((info and info.name) or tostring(oreId)))
+
+	local repathAttempts = 0
+	local stuckStrikes = 0
+	while running and MINER_CFG.ENABLED do
+		char, hum, hrp = AutoMiner.getCharParts()
+		local tool, lv = AutoMiner.getHeldPickaxe()
+		if not char or not hum or not hrp or not tool or not AutoMiner.isNodeMineable(node, lv) then
+			return false
+		end
+		if AutoMiner.distToNode(node, hrp.Position) <= AutoMiner.getSwingReach() then
+			hum:MoveTo(hrp.Position)
+			return true
+		end
+
+		if (standPos - hrp.Position).Magnitude <= 14 and AutoMiner.hasClearLine(hrp.Position, standPos, char, node) then
+			hum:MoveTo(standPos)
+			local startPos = hrp.Position
+			task.wait(MINER_CFG.STUCK_CHECK_SEC)
+			if not running or not MINER_CFG.ENABLED then
+				return false
+			end
+			if AutoMiner.distToNode(node, hrp.Position) <= AutoMiner.getSwingReach() then
+				return true
+			end
+			local movedXZ = Vector3.new(hrp.Position.X - startPos.X, 0, hrp.Position.Z - startPos.Z).Magnitude
+			if movedXZ < MINER_CFG.STUCK_MIN_MOVE then
+				stuckStrikes += 1
+				if stuckStrikes == 1 then
+					AutoMiner.sidestepUnstuck(char, hum, hrp)
+				else
+					AutoMiner.blacklist[node] = os.clock() + MINER_CFG.BLACKLIST_SEC
+					return false
+				end
+			else
+				stuckStrikes = 0
+			end
+		else
+			local waypoints = AutoMiner.computeSmartPath(hrp.Position, standPos)
+			if not waypoints or #waypoints < 2 then
+				AutoMiner.blacklist[node] = os.clock() + MINER_CFG.BLACKLIST_SEC
+				return false
+			end
+
+			local needRepath = false
+			for i = 2, #waypoints do
+				if not running or not MINER_CFG.ENABLED then
+					return false
+				end
+				char, hum, hrp = AutoMiner.getCharParts()
+				tool, lv = AutoMiner.getHeldPickaxe()
+				if not char or not hum or not hrp or not tool or not AutoMiner.isNodeMineable(node, lv) then
+					return false
+				end
+				if AutoMiner.distToNode(node, hrp.Position) <= AutoMiner.getSwingReach() then
+					hum:MoveTo(hrp.Position)
+					return true
+				end
+
+				local wp = waypoints[i]
+				if wp.Action == Enum.PathWaypointAction.Jump then
+					local now = os.clock()
+					if (now - AutoMiner.lastJumpAt) >= MINER_CFG.JUMP_COOLDOWN and hum.FloorMaterial ~= Enum.Material.Air then
+						AutoMiner.lastJumpAt = now
+						hum.Jump = true
+					end
+				end
+
+				hum:MoveTo(wp.Position)
+				local wpStart = os.clock()
+				local lastCheckPos = hrp.Position
+				local lastCheckTime = wpStart
+
+				while running and MINER_CFG.ENABLED do
+					if not node.Parent or not node:IsDescendantOf(workspace) then
+						return false
+					end
+					if AutoMiner.distToNode(node, hrp.Position) <= AutoMiner.getSwingReach() then
+						hum:MoveTo(hrp.Position)
+						return true
+					end
+					local wpDistXZ = Vector3.new(wp.Position.X - hrp.Position.X, 0, wp.Position.Z - hrp.Position.Z).Magnitude
+					if wpDistXZ <= 3.2 then
+						stuckStrikes = 0
+						break
+					end
+					local now = os.clock()
+					if (now - lastCheckTime) >= MINER_CFG.STUCK_CHECK_SEC then
+						local movedXZ = Vector3.new(hrp.Position.X - lastCheckPos.X, 0, hrp.Position.Z - lastCheckPos.Z).Magnitude
+						lastCheckPos = hrp.Position
+						lastCheckTime = now
+						if movedXZ < MINER_CFG.STUCK_MIN_MOVE then
+							stuckStrikes += 1
+							if stuckStrikes == 1 then
+								AutoMiner.sidestepUnstuck(char, hum, hrp)
+								needRepath = true
+								break
+							elseif stuckStrikes == 2 then
+								needRepath = true
+								break
+							else
+								AutoMiner.blacklist[node] = os.clock() + MINER_CFG.BLACKLIST_SEC
+								return false
+							end
+						else
+							stuckStrikes = 0
+						end
+					end
+					if (now - wpStart) > 4.0 then
+						needRepath = true
+						break
+					end
+					task.wait(0.1)
+				end
+				if needRepath then
+					break
+				end
+			end
+
+			repathAttempts += 1
+			if repathAttempts >= 3 then
+				AutoMiner.blacklist[node] = os.clock() + MINER_CFG.BLACKLIST_SEC
+				return false
+			end
+		end
+	end
+	return false
+end
+
+function AutoMiner.stepLoop()
+	if not MINER_CFG.ENABLED then
+		AutoMiner.setStatus("ปิดอยู่")
+		task.wait(0.35)
+		return
+	end
+	local _, hum, hrp = AutoMiner.getCharParts()
+	if not hum or not hrp then
+		AutoMiner.setStatus("รอตัวละครเกิด...")
+		task.wait(0.5)
+		return
+	end
+	local tool, pickLv = AutoMiner.getHeldPickaxe()
+	if not tool then
+		AutoMiner.setStatus("กรุณาถืออีเต้อก่อน")
+		task.wait(0.5)
+		return
+	end
+	if not MINER_CFG.WALK_TO_ORE then
+		local nearNode = AutoMiner.findNearestCandidate(hrp.Position, pickLv, AutoMiner.getSwingReach())
+		if nearNode then
+			AutoMiner.mineNodeInReach(nearNode)
+		else
+			AutoMiner.setStatus("พร้อมขุด (เดินเข้าใกล้แร่)")
+			task.wait(0.2)
+		end
+		return
+	end
+
+	local target = AutoMiner.findNearestCandidate(hrp.Position, pickLv, MINER_CFG.SEARCH_RADIUS)
+	if not target then
+		AutoMiner.setStatus(string.format("ไม่พบแร่ที่ขุดได้ (อีเต้อ Lv.%d)", pickLv))
+		task.wait(0.6)
+		return
+	end
+	if AutoMiner.distToNode(target, hrp.Position) <= AutoMiner.getSwingReach() then
+		AutoMiner.mineNodeInReach(target)
+	else
+		local arrived = AutoMiner.walkToNode(target)
+		if arrived and running and MINER_CFG.ENABLED then
+			AutoMiner.mineNodeInReach(target)
+		end
+	end
+end
+
+-- =========================================================
+-- [MODULE 5] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 18)
 -- =========================================================
 local function stopAll()
 	if not running then
@@ -678,15 +1150,16 @@ make("TextLabel", {
 
 local tabs = {}
 local function createTab(id, order, labelText, tabCount)
+	local gapAdjust = math.ceil((4 * (tabCount - 1)) / tabCount)
 	local btn = make("TextButton", {
 		LayoutOrder = order,
-		Size = UDim2.new(1 / tabCount, -2, 1, 0),
+		Size = UDim2.new(1 / tabCount, -gapAdjust, 1, 0),
 		BackgroundColor3 = Color.Wood,
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
 		FontFace = ThaiUI.Font.BodyBold,
 		Text = labelText,
-		TextSize = 13,
+		TextSize = 12,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
 	}, tabBar)
@@ -715,9 +1188,10 @@ local function createTab(id, order, labelText, tabCount)
 	return page
 end
 
-local autoPage = createTab("auto", 1, "🍚 ออโต้กิน", 3)
-local espPage = createTab("esp", 2, "💎 ส่องแร่", 3)
-local horsePage = createTab("horse", 3, "🐎 แรงม้า", 3)
+local autoPage = createTab("auto", 1, "🍚 กิน", 4)
+local espPage = createTab("esp", 2, "💎 แร่", 4)
+local horsePage = createTab("horse", 3, "🐎 ม้า", 4)
+local minerPage = createTab("miner", 4, "⛏️ ขุด", 4)
 
 local function selectTab(id)
 	for tid, t in pairs(tabs) do
@@ -1170,6 +1644,121 @@ make("TextLabel", {
 	TextColor3 = Color.IvoryDim,
 }, horsePage)
 
+-- Tab 4 UI: AutoMiner
+local minerStatusCard = make("Frame", {
+	LayoutOrder = 1,
+	Size = UDim2.new(1, 0, 0, 52),
+	BackgroundColor3 = Color.Wood,
+	BorderSizePixel = 0,
+}, minerPage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, minerStatusCard)
+ThaiUI.stroke(minerStatusCard, Color.WoodLine, 1, 0.25)
+
+make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 6),
+	Size = UDim2.new(1, -20, 0, 15),
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "สถานะออโต้ขุดเหมือง",
+	TextSize = 11,
+	TextColor3 = Color.IvoryDim,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, minerStatusCard)
+
+local minerStatusLbl = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 23),
+	Size = UDim2.new(1, -20, 0, 22),
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = AutoMiner.statusText,
+	TextSize = 13,
+	TextColor3 = Color.GoldBright,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, minerStatusCard)
+
+local toggleMinerBtn = make("TextButton", {
+	LayoutOrder = 2,
+	Size = UDim2.new(1, 0, 0, 38),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.Heading,
+	TextSize = 15,
+	TextColor3 = Color.Ivory,
+}, minerPage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleMinerBtn)
+local minerStroke = ThaiUI.stroke(toggleMinerBtn, Color.Gold, 1.2, 0.35)
+
+local minerModeBtn = make("TextButton", {
+	LayoutOrder = 3,
+	Size = UDim2.new(1, 0, 0, 32),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 12,
+	TextColor3 = Color.Ivory,
+}, minerPage)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, minerModeBtn)
+
+local regionRow = make("Frame", {
+	LayoutOrder = 4,
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundTransparency = 1,
+}, minerPage)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, regionRow)
+
+local regionBtns = {}
+for idx, entry in ipairs({
+	{ id = "RedCliff", label = "ผาแดง" },
+	{ id = "Cave", label = "ถ้ำหลัก" },
+	{ id = "All", label = "ทุกโซน" },
+}) do
+	local b = make("TextButton", {
+		LayoutOrder = idx,
+		Size = UDim2.new(1 / 3, -4, 1, 0),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = entry.label,
+		TextSize = 12,
+		TextColor3 = Color.Ivory,
+	}, regionRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+	regionBtns[entry.id] = b
+end
+
+makeStepperRow(minerPage, 5, "รัศมีค้นหาแร่", "m", 40, 350, 20,
+	function() return MINER_CFG.SEARCH_RADIUS end,
+	function(v) MINER_CFG.SEARCH_RADIUS = v end
+)
+
+local clearMinerBlBtn = make("TextButton", {
+	LayoutOrder = 6,
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundColor3 = Color.WoodLight,
+	BorderSizePixel = 0,
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "รีเซ็ตก้อนแร่ที่ข้ามไว้",
+	TextSize = 11,
+	TextColor3 = Color.GoldPale,
+}, minerPage)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, clearMinerBlBtn)
+
+make("TextLabel", {
+	LayoutOrder = 7,
+	Size = UDim2.new(1, 0, 0, 36),
+	BackgroundTransparency = 1,
+	TextWrapped = true,
+	FontFace = ThaiUI.Font.Body,
+	Text = "คัดแร่ตามเลเวลอีเต้ออัตโนมัติ + เดินราบไม่กระโดดมั่ว\nถ้าติดหินจะเบี่ยงออกและข้ามก้อนนั้น 30 วิ",
+	TextSize = 11,
+	TextColor3 = Color.IvoryDim,
+}, minerPage)
+
 -- Slot #18 tile in MainMenu
 menuTile = make("TextButton", {
 	Name = "Item_" .. MENU_KEY,
@@ -1297,7 +1886,33 @@ refreshUI = function()
 		toggleHorseBtn.Text = "○ แรงม้า 1,000: ปิดอยู่"
 	end
 
-	local activeCount = (AUTO_CFG.ENABLED and 1 or 0) + (ESP_CFG.ENABLED and 1 or 0) + (HORSE_CFG.ENABLED and 1 or 0)
+	minerStatusLbl.Text = AutoMiner.statusText
+	if MINER_CFG.ENABLED then
+		toggleMinerBtn.BackgroundColor3 = Color.Jade
+		minerStroke.Color = Color.JadeBright
+		toggleMinerBtn.Text = "● ออโต้ขุด: เปิดใช้งาน"
+	else
+		toggleMinerBtn.BackgroundColor3 = Color.Oxblood
+		minerStroke.Color = Color.OxbloodBright
+		toggleMinerBtn.Text = "○ ออโต้ขุด: ปิดอยู่"
+	end
+	if MINER_CFG.WALK_TO_ORE then
+		minerModeBtn.BackgroundColor3 = Color.Indigo
+		minerModeBtn.Text = "โหมด: เดินหาแร่ออโต้ (Smart Path)"
+	else
+		minerModeBtn.BackgroundColor3 = Color.WoodLight
+		minerModeBtn.Text = "โหมด: ช่วยขุดใกล้ตัว (เดินเอง)"
+	end
+	for rid, b in pairs(regionBtns) do
+		local active = (MINER_CFG.REGION_FILTER == rid)
+		b.BackgroundColor3 = active and Color.GoldDim or Color.Wood
+		b.TextColor3 = active and Color.Ivory or Color.IvoryDim
+	end
+
+	local activeCount = (AUTO_CFG.ENABLED and 1 or 0)
+		+ (ESP_CFG.ENABLED and 1 or 0)
+		+ (HORSE_CFG.ENABLED and 1 or 0)
+		+ (MINER_CFG.ENABLED and 1 or 0)
 	tileBadge.Visible = activeCount > 0
 	tileBadge.Text = activeCount .. " ON"
 end
@@ -1409,6 +2024,47 @@ end
 table.insert(connections, CollectionService:GetInstanceAddedSignal("RideableHorse"):Connect(HorseStamina.trackHorse))
 table.insert(connections, CollectionService:GetInstanceRemovedSignal("RideableHorse"):Connect(HorseStamina.untrackHorse))
 
+-- AutoMiner connections & node tracking
+for _, inst in ipairs(CollectionService:GetTagged("MiningOre")) do
+	AutoMiner.trackedNodes[inst] = true
+end
+table.insert(connections, CollectionService:GetInstanceAddedSignal("MiningOre"):Connect(function(inst)
+	AutoMiner.trackedNodes[inst] = true
+end))
+table.insert(connections, CollectionService:GetInstanceRemovedSignal("MiningOre"):Connect(function(inst)
+	AutoMiner.trackedNodes[inst] = nil
+	AutoMiner.blacklist[inst] = nil
+end))
+
+table.insert(connections, toggleMinerBtn.Activated:Connect(function()
+	MINER_CFG.ENABLED = not MINER_CFG.ENABLED
+	if MINER_CFG.ENABLED then
+		table.clear(AutoMiner.blacklist)
+	else
+		local _, hum, hrp = AutoMiner.getCharParts()
+		if hum and hrp then
+			hum:MoveTo(hrp.Position)
+		end
+		AutoMiner.statusText = "ปิดอยู่"
+	end
+	refreshUI()
+end))
+table.insert(connections, minerModeBtn.Activated:Connect(function()
+	MINER_CFG.WALK_TO_ORE = not MINER_CFG.WALK_TO_ORE
+	refreshUI()
+end))
+for rid, b in pairs(regionBtns) do
+	table.insert(connections, b.Activated:Connect(function()
+		MINER_CFG.REGION_FILTER = rid
+		table.clear(AutoMiner.blacklist)
+		refreshUI()
+	end))
+end
+table.insert(connections, clearMinerBlBtn.Activated:Connect(function()
+	table.clear(AutoMiner.blacklist)
+	AutoMiner.setStatus("รีเซ็ตรายการข้ามแล้ว")
+end))
+
 local function onStatChanged()
 	refreshUI()
 	AutoConsume.evaluateAndConsume()
@@ -1442,5 +2098,11 @@ table.insert(threads, task.spawn(function()
 	while running do
 		OreESP.update()
 		task.wait(ESP_CFG.REFRESH_INTERVAL)
+	end
+end))
+
+table.insert(threads, task.spawn(function()
+	while running do
+		AutoMiner.stepLoop()
 	end
 end))

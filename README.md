@@ -2,7 +2,7 @@
 
 ![Status](https://img.shields.io/badge/Status-Active-brightgreen) ![Language](https://img.shields.io/badge/Luau-Roblox-blue)
 
-Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume** (Hunger/Thirst management), **OreESP** (Cave Ore Highlighting), and **HorseStamina** (1,000 max stamina for all rideable horses) under a single native `ThaiUI` tabbed window.
+Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume** (Hunger/Thirst management), **OreESP** (Cave Ore Highlighting), **HorseStamina** (1,000 max stamina for all rideable horses), and **AutoMiner** (RedCliff / Cave anti-stuck smart pathfinding & mining) under a single native `ThaiUI` tabbed window.
 
 ---
 
@@ -24,7 +24,11 @@ Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**
 4. **Modular `HorseStamina` (`src/modules/HorseStamina.luau`)**
    - Tracks all `RideableHorse` models via `CollectionService` (`GetTagged`, `InstanceAdded`, `InstanceRemoved`).
    - Sets `StaminaMultiplier` up to `10` (`1,000/1,000` cap in `HorseRideClient`) with race-condition guard against server default overwrites and restores original values when toggled off.
-5. **Clean Lifecycle & Re-run Safety**
+5. **Modular `AutoMiner` (`src/modules/AutoMiner.luau`)**
+   - Supports both **RedCliff (`ผาแดง`)** and **Main Cave (`ถ้ำหลัก`)** with region filter + automatic `PickaxeConfig` `minPickaxe` level check.
+   - Solves walkable **Stand-Points** via 8-way radial floor/headroom raycasts, runs dual-pass `PathfindingService` (`AgentCanJump = false` first to stop random jumping), and uses a 3-strike Stuck Watchdog (raycast sidestep → repath → 30s blacklist).
+   - Offers 2 modes: `เดินหาแร่ออโต้ (Smart Path)` and `ช่วยขุดใกล้ตัว (เดินเอง)`.
+6. **Clean Lifecycle & Re-run Safety**
    - All `Highlight` and `BillboardGui` instances live inside `SuwanaHelperGui` via `Adornee` (zero workspace pollution).
    - Re-running cleans up legacy tiles/GUIs and cancels old connections/threads via `gui.Destroying`.
 
@@ -41,7 +45,8 @@ suwana-helper-hub/
 │   └── modules/
 │       ├── AutoConsume.luau      # Hunger/Thirst monitor & hotbar auto-consume module
 │       ├── OreESP.luau           # CollectionService Ore ESP with 26-Highlight pool
-│       └── HorseStamina.luau     # CollectionService RideableHorse 1,000 stamina module
+│       ├── HorseStamina.luau     # CollectionService RideableHorse 1,000 stamina module
+│       └── AutoMiner.luau        # RedCliff & Cave anti-stuck pathfinding + mining module
 ├── dist/
 │   └── SuwanaHelperHub.lua       # Single-file standalone bundle (ready to run directly)
 ├── .gitignore
@@ -90,6 +95,18 @@ suwana-helper-hub/
 | `:setEnabled(bool)` / `:isEnabled()` | Toggle boost ON/OFF cleanly |
 | `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
 | `:start()` / `:destroy()` | Start/stop `CollectionService` listeners and clean up all connections |
+
+### `AutoMiner` (`src/modules/AutoMiner.luau`)
+| Function | Description |
+|---|---|
+| `AutoMiner.new(overrides?)` | Create instance (default region `RedCliff`, Smart Path enabled) |
+| `:findStandPoint(node, origin, char)` | 8-way radial floor + headroom raycast solver inside `SwingReach` |
+| `:computeSmartPath(fromPos, toPos)` | Dual-pass `PathfindingService` (`AgentCanJump = false` → fallback `true`) |
+| `:sidestepUnstuck(char, hum, hrp)` | Raycast-guided lateral/back sidestep to clear rock corners without jumping |
+| `:isNodeMineable(node, pickLv)` | Filter by region, `minPickaxe` level, and 30s unreachable blacklist |
+| `:walkToNode(node)` / `:mineNodeInReach(node)` | Anti-stuck navigation + legal `mineTime` `SwingRequest` loop |
+| `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
+| `:start()` / `:destroy()` | Start/stop `CollectionService` tracking and worker thread cleanly |
 
 ### `MenuHub` (`src/ui/MenuHub.luau`)
 | Function | Description |

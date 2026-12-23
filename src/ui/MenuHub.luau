@@ -424,7 +424,7 @@ function MenuHub:addTab(id: string, title: string, isEnabledProvider: (() -> boo
 		AutoButtonColor = false,
 		FontFace = self.thaiUI.Font.BodyBold,
 		Text = title,
-		TextSize = 13,
+		TextSize = 12,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
 	}, self.tabBar)
@@ -456,8 +456,9 @@ function MenuHub:addTab(id: string, title: string, isEnabledProvider: (() -> boo
 
 	-- Rebalance tab widths equally
 	local count = #self.tabOrder
+	local gapAdjust = math.ceil((4 * (count - 1)) / count)
 	for _, tid in ipairs(self.tabOrder) do
-		self.tabs[tid].btn.Size = UDim2.new(1 / count, -2, 1, 0)
+		self.tabs[tid].btn.Size = UDim2.new(1 / count, -gapAdjust, 1, 0)
 	end
 
 	table.insert(self.connections, btn.Activated:Connect(function()
