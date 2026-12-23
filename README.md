@@ -2,7 +2,7 @@
 
 ![Status](https://img.shields.io/badge/Status-Active-brightgreen) ![Language](https://img.shields.io/badge/Luau-Roblox-blue)
 
-Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume** (Hunger/Thirst management) and **OreESP** (Cave Ore Highlighting) under a single native `ThaiUI` tabbed window.
+Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume** (Hunger/Thirst management), **OreESP** (Cave Ore Highlighting), and **HorseStamina** (1,000 max stamina for all rideable horses) under a single native `ThaiUI` tabbed window.
 
 ---
 
@@ -21,7 +21,10 @@ Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**
    - Reads all 10 ore definitions dynamically from `ReplicatedStorage.MiningSystem.OreConfig`.
    - Uses a **26-Highlight distance-prioritized pool** to stay safely below Roblox's 31-Highlight engine cap while rendering `BillboardGui` labels for all matching ores in range.
    - Supports through-walls toggle (`AlwaysOnTop` / `Occluded`), distance stepper (`50–400m`), quick presets (`All` / `Rare+` / `None`), and per-ore filtering.
-4. **Clean Lifecycle & Re-run Safety**
+4. **Modular `HorseStamina` (`src/modules/HorseStamina.luau`)**
+   - Tracks all `RideableHorse` models via `CollectionService` (`GetTagged`, `InstanceAdded`, `InstanceRemoved`).
+   - Sets `StaminaMultiplier` up to `10` (`1,000/1,000` cap in `HorseRideClient`) with race-condition guard against server default overwrites and restores original values when toggled off.
+5. **Clean Lifecycle & Re-run Safety**
    - All `Highlight` and `BillboardGui` instances live inside `SuwanaHelperGui` via `Adornee` (zero workspace pollution).
    - Re-running cleans up legacy tiles/GUIs and cancels old connections/threads via `gui.Destroying`.
 
@@ -37,7 +40,8 @@ suwana-helper-hub/
 │   │   └── MenuHub.luau          # Slot #18 tile + pluggable tabbed ThaiUI modal
 │   └── modules/
 │       ├── AutoConsume.luau      # Hunger/Thirst monitor & hotbar auto-consume module
-│       └── OreESP.luau           # CollectionService Ore ESP with 26-Highlight pool
+│       ├── OreESP.luau           # CollectionService Ore ESP with 26-Highlight pool
+│       └── HorseStamina.luau     # CollectionService RideableHorse 1,000 stamina module
 ├── dist/
 │   └── SuwanaHelperHub.lua       # Single-file standalone bundle (ready to run directly)
 ├── .gitignore
@@ -74,6 +78,18 @@ suwana-helper-hub/
 | `:setEnabled(bool)` / `:isEnabled()` | Toggle ESP state |
 | `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
 | `:start()` / `:destroy()` | Manage `CollectionService` listeners, loop thread, and cleanup |
+
+### `HorseStamina` (`src/modules/HorseStamina.luau`)
+| Function | Description |
+|---|---|
+| `HorseStamina.new(overrides?)` | Create instance (default `TARGET_MULT = 10` → `1,000` stamina) |
+| `:enforce(horse)` | Lock `StaminaMultiplier` attribute to target multiplier |
+| `:applyAll()` | Apply target multiplier (or restore original values when disabled) |
+| `:trackHorse(horse)` / `:untrackHorse(horse)` | Attach/detach `GetAttributeChangedSignal` per `RideableHorse` |
+| `:getTrackedCount()` | Return count of active rideable horses in workspace |
+| `:setEnabled(bool)` / `:isEnabled()` | Toggle boost ON/OFF cleanly |
+| `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
+| `:start()` / `:destroy()` | Start/stop `CollectionService` listeners and clean up all connections |
 
 ### `MenuHub` (`src/ui/MenuHub.luau`)
 | Function | Description |

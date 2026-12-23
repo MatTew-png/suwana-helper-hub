@@ -4,6 +4,7 @@
 	Source modules:
 		- src/modules/AutoConsume.luau
 		- src/modules/OreESP.luau
+		- src/modules/HorseStamina.luau
 		- src/ui/MenuHub.luau
 		- src/init.client.luau
 ]]
@@ -63,6 +64,13 @@ local ESP_CFG = {
 	MAX_DISTANCE = 150,
 	MAX_HIGHLIGHTS = 26,
 	REFRESH_INTERVAL = 0.35,
+}
+
+local HORSE_CFG = {
+	ENABLED = true,
+	TARGET_MULT = 10, -- 10 * 100 = 1,000 แรงม้า (เพดานของ HorseRideClient)
+	MIN_MULT = 5,
+	MAX_MULT = 10,
 }
 
 local function make(className, props, parent)
@@ -437,7 +445,95 @@ table.insert(connections, CollectionService:GetInstanceRemovedSignal("MiningOre"
 end))
 
 -- =========================================================
--- [MODULE 3] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 18)
+-- [MODULE 3] HorseStamina — แรงม้า 1,000 ทุกตัว (RideableHorse)
+-- =========================================================
+local HorseStamina = {}
+HorseStamina.horseConns = {}
+HorseStamina.originalMults = {}
+
+function HorseStamina.getTrackedCount()
+	local n = 0
+	for horse in pairs(HorseStamina.horseConns) do
+		if horse.Parent then
+			n += 1
+		end
+	end
+	return n
+end
+
+function HorseStamina.enforce(horse)
+	if not HORSE_CFG.ENABLED then
+		return
+	end
+	local target = math.clamp(HORSE_CFG.TARGET_MULT, HORSE_CFG.MIN_MULT, HORSE_CFG.MAX_MULT)
+	if horse:GetAttribute("StaminaMultiplier") ~= target then
+		horse:SetAttribute("StaminaMultiplier", target)
+	end
+end
+
+function HorseStamina.applyAll()
+	local target = math.clamp(HORSE_CFG.TARGET_MULT, HORSE_CFG.MIN_MULT, HORSE_CFG.MAX_MULT)
+	for horse in pairs(HorseStamina.horseConns) do
+		if horse.Parent then
+			if HORSE_CFG.ENABLED then
+				if horse:GetAttribute("StaminaMultiplier") ~= target then
+					horse:SetAttribute("StaminaMultiplier", target)
+				end
+			else
+				local orig = HorseStamina.originalMults[horse]
+				if orig ~= nil and horse:GetAttribute("StaminaMultiplier") ~= orig then
+					horse:SetAttribute("StaminaMultiplier", orig)
+				end
+			end
+		end
+	end
+end
+
+local refreshUI = nil
+
+function HorseStamina.trackHorse(horse)
+	if not horse:IsA("Model") or HorseStamina.horseConns[horse] then
+		return
+	end
+	local current = horse:GetAttribute("StaminaMultiplier")
+	if type(current) == "number" then
+		HorseStamina.originalMults[horse] = current
+	end
+	if HORSE_CFG.ENABLED then
+		HorseStamina.enforce(horse)
+	end
+	HorseStamina.horseConns[horse] = horse:GetAttributeChangedSignal("StaminaMultiplier"):Connect(function()
+		if HORSE_CFG.ENABLED then
+			HorseStamina.enforce(horse)
+		end
+	end)
+	if refreshUI then
+		refreshUI()
+	end
+end
+
+function HorseStamina.untrackHorse(horse)
+	local conn = HorseStamina.horseConns[horse]
+	if conn then
+		conn:Disconnect()
+		HorseStamina.horseConns[horse] = nil
+	end
+	HorseStamina.originalMults[horse] = nil
+	if refreshUI then
+		refreshUI()
+	end
+end
+
+function HorseStamina.clearAll()
+	for horse, conn in pairs(HorseStamina.horseConns) do
+		conn:Disconnect()
+		HorseStamina.horseConns[horse] = nil
+	end
+	table.clear(HorseStamina.originalMults)
+end
+
+-- =========================================================
+-- [MODULE 4] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 18)
 -- =========================================================
 local function stopAll()
 	if not running then
@@ -453,6 +549,7 @@ local function stopAll()
 	end
 	table.clear(threads)
 	OreESP.clearAll()
+	HorseStamina.clearAll()
 	if menuTile and menuTile.Parent then
 		menuTile:Destroy()
 	end
@@ -618,8 +715,9 @@ local function createTab(id, order, labelText, tabCount)
 	return page
 end
 
-local autoPage = createTab("auto", 1, "🍚 ออโต้กิน", 2)
-local espPage = createTab("esp", 2, "💎 ส่องแร่", 2)
+local autoPage = createTab("auto", 1, "🍚 ออโต้กิน", 3)
+local espPage = createTab("esp", 2, "💎 ส่องแร่", 3)
+local horsePage = createTab("horse", 3, "🐎 แรงม้า", 3)
 
 local function selectTab(id)
 	for tid, t in pairs(tabs) do
@@ -993,6 +1091,85 @@ for idx, oreId in ipairs(OreESP.oreOrder) do
 	oreButtons[oreId] = { btn = b, stroke = st, dot = dot, label = lbl }
 end
 
+-- Tab 3 UI: HorseStamina
+local horseInfoCard = make("Frame", {
+	LayoutOrder = 1,
+	Size = UDim2.new(1, 0, 0, 56),
+	BackgroundColor3 = Color.Wood,
+	BorderSizePixel = 0,
+}, horsePage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, horseInfoCard)
+ThaiUI.stroke(horseInfoCard, Color.WoodLine, 1, 0.25)
+
+make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 6),
+	Size = UDim2.new(1, -20, 0, 16),
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "แรงม้าสูงสุด (RideableHorse)",
+	TextSize = 12,
+	TextColor3 = Color.IvoryDim,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, horseInfoCard)
+
+local horseSummaryLbl = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 24),
+	Size = UDim2.new(1, -20, 0, 22),
+	FontFace = ThaiUI.Font.Number,
+	Text = "1000 แรงม้า · พบม้า 0 ตัว",
+	TextSize = 15,
+	TextColor3 = Color.GoldBright,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, horseInfoCard)
+
+local toggleHorseBtn = make("TextButton", {
+	LayoutOrder = 2,
+	Size = UDim2.new(1, 0, 0, 40),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.Heading,
+	TextSize = 15,
+	TextColor3 = Color.Ivory,
+}, horsePage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleHorseBtn)
+local horseStroke = ThaiUI.stroke(toggleHorseBtn, Color.Gold, 1.2, 0.35)
+
+makeStepperRow(horsePage, 3, "ตัวคูณแรงม้า (x100)", "x", HORSE_CFG.MIN_MULT, HORSE_CFG.MAX_MULT, 1,
+	function() return HORSE_CFG.TARGET_MULT end,
+	function(v) HORSE_CFG.TARGET_MULT = v end,
+	function()
+		HorseStamina.applyAll()
+		if refreshUI then
+			refreshUI()
+		end
+	end
+)
+
+local applyHorseBtn = make("TextButton", {
+	LayoutOrder = 4,
+	Size = UDim2.new(1, 0, 0, 32),
+	BackgroundColor3 = Color.WoodLight,
+	BorderSizePixel = 0,
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "บังคับอัปเดตม้าทุกตัวตอนนี้",
+	TextSize = 12,
+	TextColor3 = Color.GoldPale,
+}, horsePage)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, applyHorseBtn)
+ThaiUI.stroke(applyHorseBtn, Color.GoldDim, 1, 0.3)
+
+make("TextLabel", {
+	LayoutOrder = 5,
+	Size = UDim2.new(1, 0, 0, 40),
+	BackgroundTransparency = 1,
+	TextWrapped = true,
+	FontFace = ThaiUI.Font.Body,
+	Text = "ตั้ง StaminaMultiplier = 10 (1,000 แรงม้าสูงสุดของเกม)\nหากกำลังขี่ม้าอยู่ ให้ลงแล้วขึ้นใหม่ 1 รอบเพื่อให้หลอดอัปเดต",
+	TextSize = 11,
+	TextColor3 = Color.IvoryDim,
+}, horsePage)
+
 -- Slot #18 tile in MainMenu
 menuTile = make("TextButton", {
 	Name = "Item_" .. MENU_KEY,
@@ -1067,7 +1244,7 @@ table.insert(connections, menuTile.MouseLeave:Connect(function()
 	TweenService:Create(tileHoverScale, hoverTweenInfo, { Scale = 1 }):Play()
 end))
 
-local function refreshUI()
+refreshUI = function()
 	local h = AutoConsume.readPercent("Hunger")
 	local t = AutoConsume.readPercent("Thirst")
 	hungerCard.valueLabel.Text = math.floor(h + 0.5) .. "%"
@@ -1108,7 +1285,19 @@ local function refreshUI()
 		ui.label.TextColor3 = on and Color.Ivory or Color.IvoryMute
 	end
 
-	local activeCount = (AUTO_CFG.ENABLED and 1 or 0) + (ESP_CFG.ENABLED and 1 or 0)
+	local staminaVal = math.floor(HORSE_CFG.TARGET_MULT * 100 + 0.5)
+	horseSummaryLbl.Text = string.format("%d แรงม้า · พบม้า %d ตัว", staminaVal, HorseStamina.getTrackedCount())
+	if HORSE_CFG.ENABLED then
+		toggleHorseBtn.BackgroundColor3 = Color.Jade
+		horseStroke.Color = Color.JadeBright
+		toggleHorseBtn.Text = "● แรงม้า 1,000: เปิดใช้งาน"
+	else
+		toggleHorseBtn.BackgroundColor3 = Color.Oxblood
+		horseStroke.Color = Color.OxbloodBright
+		toggleHorseBtn.Text = "○ แรงม้า 1,000: ปิดอยู่"
+	end
+
+	local activeCount = (AUTO_CFG.ENABLED and 1 or 0) + (ESP_CFG.ENABLED and 1 or 0) + (HORSE_CFG.ENABLED and 1 or 0)
 	tileBadge.Visible = activeCount > 0
 	tileBadge.Text = activeCount .. " ON"
 end
@@ -1203,6 +1392,22 @@ for oreId, ui in pairs(oreButtons) do
 		OreESP.update()
 	end))
 end
+
+table.insert(connections, toggleHorseBtn.Activated:Connect(function()
+	HORSE_CFG.ENABLED = not HORSE_CFG.ENABLED
+	HorseStamina.applyAll()
+	refreshUI()
+end))
+table.insert(connections, applyHorseBtn.Activated:Connect(function()
+	HorseStamina.applyAll()
+	refreshUI()
+end))
+
+for _, horse in ipairs(CollectionService:GetTagged("RideableHorse")) do
+	HorseStamina.trackHorse(horse)
+end
+table.insert(connections, CollectionService:GetInstanceAddedSignal("RideableHorse"):Connect(HorseStamina.trackHorse))
+table.insert(connections, CollectionService:GetInstanceRemovedSignal("RideableHorse"):Connect(HorseStamina.untrackHorse))
 
 local function onStatChanged()
 	refreshUI()

@@ -7,6 +7,7 @@
 local MenuHub = require(script.ui.MenuHub)
 local AutoConsume = require(script.modules.AutoConsume)
 local OreESP = require(script.modules.OreESP)
+local HorseStamina = require(script.modules.HorseStamina)
 
 local hub = MenuHub.new({
 	menuKey = "nextpage",
@@ -39,7 +40,18 @@ hub:registerCleanup(function()
 	oreEsp:destroy()
 end)
 
+-- 3) Mount HorseStamina (Tab 3)
+local horseStamina = HorseStamina.new()
+local horsePage = hub:addTab("horse", "🐎 แรงม้า", function()
+	return horseStamina:isEnabled()
+end)
+hub:registerRefresher(horseStamina:mountTab(horsePage, hub.thaiUI, uiHelpers, refreshAll))
+hub:registerCleanup(function()
+	horseStamina:destroy()
+end)
+
 -- Start modules and display hub
 hub:mount("auto")
 autoConsume:start()
 oreEsp:start()
+horseStamina:start()
