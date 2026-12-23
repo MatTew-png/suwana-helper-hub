@@ -80,7 +80,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Name = "MainPanel",
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(344, 460),
+		Size = UDim2.fromOffset(360, 466),
 		BackgroundColor3 = Color.WoodDeep,
 		BorderSizePixel = 0,
 		Visible = false,

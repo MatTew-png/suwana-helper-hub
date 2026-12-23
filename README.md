@@ -2,7 +2,7 @@
 
 ![Status](https://img.shields.io/badge/Status-Active-brightgreen) ![Language](https://img.shields.io/badge/Luau-Roblox-blue)
 
-Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume** (Hunger/Thirst management), **OreESP** (Cave Ore Highlighting), **HorseStamina** (1,000 max stamina for all rideable horses), and **AutoMiner** (RedCliff / Cave anti-stuck smart pathfinding & mining) under a single native `ThaiUI` tabbed window.
+Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume**, **OreESP**, **HorseStamina**, **AutoMiner**, and **AutoCultivation** under a single native `ThaiUI` tabbed window.
 
 ---
 
@@ -29,7 +29,10 @@ Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**
    - Solves walkable **Stand-Points** via 8-way radial floor/headroom raycasts, runs dual-pass `PathfindingService` (`AgentCanJump = false` first to stop random jumping), and uses a 3-strike Stuck Watchdog (raycast sidestep → repath → 30s blacklist).
    - Supports rarity-first priority (`แก้วมณีนาคราช > เหล็กไหล > ไพลินจันท์ > ทับทิมสยาม > เพชร > มรกต > ชาดผาแดง > ทองคำ > เหล็ก > ทองแดง`) with mid-walk preemption if a rarer ore spawns, or toggleable `Nearest` mode.
    - Offers 2 modes: `เดินหาแร่` (Smart Path) and `ขุดใกล้ตัว` (Assist Only).
-6. **Clean Lifecycle & Re-run Safety**
+6. **Modular `AutoCultivation` (`src/modules/AutoCultivation.luau`)**
+   - Supports all 4 `PhysicalCultivation` lines: **Strength** (`CultPunchTarget` M1), **Durability** (exact `"ram"` -> `"brace"` timing), **TrackRun** (`Config.TRACK` rounded-rect centerline for Stamina + Agility together), and **FreeRun** (Stamina anywhere).
+   - Built-in **Auto-Rest Safety** walks to `CultRestSpot` when fatigue/injury reaches threshold (preventing 180s faint blackout) + optional **Auto-Promote** and 1-click Dojo navigation.
+7. **Clean Lifecycle & Re-run Safety**
    - All `Highlight` and `BillboardGui` instances live inside `SuwanaHelperGui` via `Adornee` (zero workspace pollution).
    - Re-running cleans up legacy tiles/GUIs and cancels old connections/threads via `gui.Destroying`.
 
@@ -47,7 +50,8 @@ suwana-helper-hub/
 │       ├── AutoConsume.luau      # Hunger/Thirst monitor & hotbar auto-consume module
 │       ├── OreESP.luau           # CollectionService Ore ESP with 26-Highlight pool
 │       ├── HorseStamina.luau     # CollectionService RideableHorse 1,000 stamina module
-│       └── AutoMiner.luau        # RedCliff & Cave anti-stuck pathfinding + mining module
+│       ├── AutoMiner.luau        # RedCliff & Cave anti-stuck pathfinding + rarity priority
+│       └── AutoCultivation.luau  # PhysicalCultivation 4-line trainer + Auto-Rest safety
 ├── dist/
 │   └── SuwanaHelperHub.lua       # Single-file standalone bundle (ready to run directly)
 ├── .gitignore
@@ -109,6 +113,17 @@ suwana-helper-hub/
 | `:walkToNode(node)` / `:mineNodeInReach(node)` | Anti-stuck navigation + legal `mineTime` `SwingRequest` loop |
 | `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
 | `:start()` / `:destroy()` | Start/stop `CollectionService` tracking and worker thread cleanly |
+
+### `AutoCultivation` (`src/modules/AutoCultivation.luau`)
+| Function | Description |
+|---|---|
+| `AutoCultivation.new(overrides?)` | Initialize cultivation trainer and compute `Config.TRACK` centerline waypoints |
+| `:doStrength()` / `:doDurability()` | Punch `CultPunchTarget` (auto-equip fists) / auto-brace on `"ram"` timestamp |
+| `:doTrackRun()` / `:doFreeRun()` | Sprint around dojo track (`Stamina` + `Agility`) or run circle anywhere (`Stamina`) |
+| `:shouldRest()` / `:doRest()` | Monitor `fatigue`/`injury` and rest at `CultRestSpot` before hitting `FAINT = 100` |
+| `:tryAutoPromote()` | Automatically invoke `Request("promote", line)` when requirements are met |
+| `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
+| `:start()` / `:destroy()` | Manage `CultEvent`, `Heartbeat`, and worker thread cleanup |
 
 ### `MenuHub` (`src/ui/MenuHub.luau`)
 | Function | Description |

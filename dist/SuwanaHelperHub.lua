@@ -6,6 +6,7 @@
 		- src/modules/OreESP.luau
 		- src/modules/HorseStamina.luau
 		- src/modules/AutoMiner.luau
+		- src/modules/AutoCultivation.luau
 		- src/ui/MenuHub.luau
 		- src/init.client.luau
 ]]
@@ -14,6 +15,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
 local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
 local StarterGui = game:GetService("StarterGui")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
@@ -32,6 +34,21 @@ local MiningSystem = ReplicatedStorage:WaitForChild("MiningSystem")
 local OreConfig = require(MiningSystem:WaitForChild("OreConfig"))
 local PickaxeConfig = require(MiningSystem:WaitForChild("PickaxeConfig"))
 local SwingRequest = MiningSystem:WaitForChild("Remotes"):WaitForChild("SwingRequest")
+
+local CultFolder = ReplicatedStorage:WaitForChild("PhysicalCultivation")
+local CultConfig = require(CultFolder:WaitForChild("Config"))
+local CultRemotes = CultFolder:WaitForChild("Remotes")
+local CultRequest = CultRemotes:WaitForChild("Request")
+local CultEvent = CultRemotes:WaitForChild("Event")
+
+local CombatFolder = ReplicatedStorage:WaitForChild("Combat")
+local CombatInput = CombatFolder:WaitForChild("Remotes"):WaitForChild("CombatInput")
+local okCC, CombatController = pcall(function()
+	return require(CombatFolder:WaitForChild("Client"):WaitForChild("CombatController"))
+end)
+if not okCC then
+	CombatController = nil
+end
 
 local MenuCommand = LocalPlayer:WaitForChild("MenuCommand", 10)
 local MainMenuGui = PlayerGui:WaitForChild("MainMenu")
@@ -90,6 +107,17 @@ local MINER_CFG = {
 	STUCK_MIN_MOVE = 1.15,
 	BLACKLIST_SEC = 30,
 	JUMP_COOLDOWN = 1.6,
+}
+
+local CULT_CFG = {
+	ENABLED = false,
+	MODE = "Strength", -- "Strength" | "Durability" | "TrackRun" | "FreeRun"
+	AUTO_REST = true,
+	REST_AT_PCT = 65,
+	RESUME_AT_PCT = 15,
+	AUTO_PROMOTE = true,
+	PUNCH_INTERVAL = 0.36,
+	SPRINT_SPEED = 25,
 }
 
 local function make(className, props, parent)
@@ -1046,7 +1074,319 @@ function AutoMiner.stepLoop()
 end
 
 -- =========================================================
--- [MODULE 5] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 18)
+-- [MODULE 5] AutoCultivation — ออโต้ฝึกวิชากาย (4 สาย + พักกันสลบ)
+-- =========================================================
+local AutoCultivation = {}
+AutoCultivation.state = nil
+AutoCultivation.isResting = false
+AutoCultivation.isBracing = false
+AutoCultivation.statusText = "ปิดอยู่"
+AutoCultivation.sprintingNow = false
+AutoCultivation.lastPunchAt = 0
+AutoCultivation.lastStatePollAt = 0
+AutoCultivation.lastPromoteCheckAt = 0
+AutoCultivation.trackIndex = 1
+AutoCultivation.freeOrigin = nil
+AutoCultivation.freeAngle = 0
+
+local function buildTrackWaypoints(tr)
+	local cx, cy, cz = tr.Center.X, tr.Center.Y, tr.Center.Z
+	local ix, iz, r = tr.HalfX - tr.Corner, tr.HalfZ - tr.Corner, tr.Corner
+	local pts = {}
+	for _, c in ipairs({
+		{ x = cx + ix, z = cz + iz, a0 = 0, a1 = math.pi * 0.5 },
+		{ x = cx - ix, z = cz + iz, a0 = math.pi * 0.5, a1 = math.pi },
+		{ x = cx - ix, z = cz - iz, a0 = math.pi, a1 = math.pi * 1.5 },
+		{ x = cx + ix, z = cz - iz, a0 = math.pi * 1.5, a1 = math.pi * 2.0 },
+	}) do
+		for step = 0, 4 do
+			local a = c.a0 + (c.a1 - c.a0) * (step / 4)
+			table.insert(pts, Vector3.new(c.x + math.cos(a) * r, cy, c.z + math.sin(a) * r))
+		end
+	end
+	return pts
+end
+AutoCultivation.trackWaypoints = buildTrackWaypoints(CultConfig.TRACK)
+
+function AutoCultivation.setStatus(text)
+	if AutoCultivation.statusText ~= text then
+		AutoCultivation.statusText = text
+		if refreshUI then
+			refreshUI()
+		end
+	end
+end
+
+function AutoCultivation.fetchState()
+	local ok, res = pcall(CultRequest.InvokeServer, CultRequest, "get")
+	if ok and type(res) == "table" and res.state then
+		AutoCultivation.state = res.state
+		if refreshUI then
+			refreshUI()
+		end
+	end
+end
+
+function AutoCultivation.getNearestTagged(tagName, origin)
+	local bestInst, bestPos, bestDist = nil, nil, math.huge
+	for _, inst in ipairs(CollectionService:GetTagged(tagName)) do
+		if inst:IsDescendantOf(workspace) then
+			local pos = nil
+			if inst:IsA("BasePart") then
+				pos = inst.Position
+			elseif inst:IsA("Model") then
+				pos = inst:GetBoundingBox().Position
+			end
+			if pos then
+				local d = (pos - origin).Magnitude
+				if d < bestDist then
+					bestDist = d
+					bestInst = inst
+					bestPos = pos
+				end
+			end
+		end
+	end
+	return bestInst, bestPos, bestDist
+end
+
+function AutoCultivation.tryAutoPromote()
+	if not CULT_CFG.AUTO_PROMOTE or not AutoCultivation.state then
+		return
+	end
+	local now = os.clock()
+	if (now - AutoCultivation.lastPromoteCheckAt) < 4 then
+		return
+	end
+	AutoCultivation.lastPromoteCheckAt = now
+
+	local linesToCheck = if CULT_CFG.MODE == "TrackRun"
+		then { "Stamina", "Agility" }
+		elseif CULT_CFG.MODE == "FreeRun" then { "Stamina" }
+		else { CULT_CFG.MODE }
+
+	for _, line in ipairs(linesToCheck) do
+		local rank = (AutoCultivation.state.ranks and AutoCultivation.state.ranks[line]) or 1
+		local nextSpec = CultConfig.PROMOTE[line] and CultConfig.PROMOTE[line][rank + 1]
+		if nextSpec then
+			local statsMet = true
+			for _, req in ipairs(nextSpec.need) do
+				local cur = (AutoCultivation.state.stats and AutoCultivation.state.stats[req[1]]) or 0
+				if cur < req[2] then
+					statsMet = false
+					break
+				end
+			end
+			local questMet = (not nextSpec.quest) or (AutoCultivation.state.quests and AutoCultivation.state.quests[line .. "_" .. (rank + 1)] ~= nil)
+			if statsMet and questMet then
+				local ok, res = pcall(CultRequest.InvokeServer, CultRequest, "promote", line)
+				if ok and type(res) == "table" and res.state then
+					AutoCultivation.state = res.state
+					if refreshUI then
+						refreshUI()
+					end
+				end
+			end
+		end
+	end
+end
+
+function AutoCultivation.shouldRest()
+	if not CULT_CFG.AUTO_REST or not AutoCultivation.state then
+		return false
+	end
+	local fat = tonumber(AutoCultivation.state.fatigue) or 0
+	local inj = tonumber(AutoCultivation.state.injury) or 0
+	local rec = tonumber(AutoCultivation.state.recover) or 0
+	if rec > 0 then
+		AutoCultivation.isResting = true
+		return true
+	end
+	if AutoCultivation.isResting then
+		if fat <= CULT_CFG.RESUME_AT_PCT and inj <= CULT_CFG.RESUME_AT_PCT then
+			AutoCultivation.isResting = false
+			return false
+		end
+		return true
+	end
+	if fat >= CULT_CFG.REST_AT_PCT or inj >= CULT_CFG.REST_AT_PCT then
+		AutoCultivation.isResting = true
+		return true
+	end
+	return false
+end
+
+function AutoCultivation.stepLoop()
+	if not CULT_CFG.ENABLED then
+		AutoCultivation.sprintingNow = false
+		AutoCultivation.setStatus("ปิดอยู่")
+		task.wait(0.35)
+		return
+	end
+	local now = os.clock()
+	if (not AutoCultivation.state) or (now - AutoCultivation.lastStatePollAt) >= 8 then
+		AutoCultivation.lastStatePollAt = now
+		AutoCultivation.fetchState()
+	end
+	local char, hum, hrp = AutoMiner.getCharParts()
+	if not char or not hum or not hrp then
+		AutoCultivation.sprintingNow = false
+		AutoCultivation.setStatus("รอตัวละครเกิด...")
+		task.wait(0.5)
+		return
+	end
+
+	AutoCultivation.tryAutoPromote()
+
+	if AutoCultivation.shouldRest() then
+		AutoCultivation.sprintingNow = false
+		local _, restPos, dist = AutoCultivation.getNearestTagged(CultConfig.TAG.Rest, hrp.Position)
+		if restPos and dist > 4.5 and dist < 160 then
+			AutoCultivation.setStatus("ความล้าสูง → เดินไปจุดพักฟื้น")
+			hum:MoveTo(restPos)
+		else
+			hum:MoveTo(hrp.Position)
+			local fat = math.floor((AutoCultivation.state and AutoCultivation.state.fatigue) or 0)
+			local inj = math.floor((AutoCultivation.state and AutoCultivation.state.injury) or 0)
+			AutoCultivation.setStatus(string.format("กำลังพักฟื้น (ล้า %d%% / บาดเจ็บ %d%%)", fat, inj))
+		end
+		task.wait(0.6)
+		return
+	end
+
+	local mode = CULT_CFG.MODE
+	if mode == "Strength" then
+		AutoCultivation.sprintingNow = false
+		local _, bagPos, dist = AutoCultivation.getNearestTagged(CultConfig.TAG.Punch, hrp.Position)
+		if not bagPos then
+			AutoCultivation.setStatus("ไม่พบกระสอบทราย (ไปที่โรงฝึกวิชากาย)")
+			task.wait(0.8)
+			return
+		end
+		if char:FindFirstChildOfClass("Tool") then
+			hum:UnequipTools()
+			task.wait(0.15)
+		end
+		if char:GetAttribute("FistsEquipped") ~= true then
+			CombatInput:FireServer("ToggleFists")
+			task.wait(0.35)
+			return
+		end
+		if dist > 4.4 then
+			AutoCultivation.setStatus(string.format("เดินไปกระสอบทราย (%dm)", math.floor(dist + 0.5)))
+			local dir = Vector3.new(hrp.Position.X - bagPos.X, 0, hrp.Position.Z - bagPos.Z)
+			local off = (dir.Magnitude > 0.1) and (dir.Unit * 3.0) or Vector3.new(0, 0, 3.0)
+			hum:MoveTo(Vector3.new(bagPos.X + off.X, bagPos.Y, bagPos.Z + off.Z))
+			task.wait(0.25)
+			return
+		end
+		hum:MoveTo(hrp.Position)
+		local lookTarget = Vector3.new(bagPos.X, hrp.Position.Y, bagPos.Z)
+		if (lookTarget - hrp.Position).Magnitude > 0.25 then
+			hrp.CFrame = CFrame.lookAt(hrp.Position, lookTarget)
+		end
+		AutoCultivation.setStatus("กำลังฝึกพลังหมัด (ต่อยเป้า)")
+		if (os.clock() - AutoCultivation.lastPunchAt) >= CULT_CFG.PUNCH_INTERVAL then
+			AutoCultivation.lastPunchAt = os.clock()
+			if CombatController and CombatController.Press then
+				pcall(function()
+					CombatController.Press("M1")
+					task.delay(0.08, function()
+						if CombatController.Release then
+							CombatController.Release("M1")
+						end
+					end)
+				end)
+			else
+				CombatInput:FireServer("M1", "Light")
+			end
+		end
+		task.wait(0.1)
+	elseif mode == "Durability" then
+		AutoCultivation.sprintingNow = false
+		if AutoCultivation.isBracing then
+			AutoCultivation.setStatus("กำลังตั้งรับซุงอัตโนมัติ (ตรงจังหวะ)")
+			task.wait(0.25)
+			return
+		end
+		local station, pos, dist = AutoCultivation.getNearestTagged(CultConfig.TAG.Brace, hrp.Position)
+		if not station or not pos then
+			AutoCultivation.setStatus("ไม่พบซุงทดสอบ (ไปที่โรงฝึกวิชากาย)")
+			task.wait(0.8)
+			return
+		end
+		if dist > 6 then
+			AutoCultivation.setStatus(string.format("เดินไปซุงทดสอบ (%dm)", math.floor(dist + 0.5)))
+			hum:MoveTo(pos)
+			task.wait(0.3)
+			return
+		end
+		hum:MoveTo(hrp.Position)
+		AutoCultivation.setStatus("พร้อมตั้งรับอัตโนมัติ (กด E ที่ซุงเพื่อเริ่ม)")
+		task.wait(0.4)
+	elseif mode == "TrackRun" then
+		if hum.Sit or hum.SeatPart then
+			AutoCultivation.sprintingNow = false
+			AutoCultivation.setStatus("ลงจากพาหนะก่อน (ขี่ม้าไม่นับวิ่ง)")
+			task.wait(0.5)
+			return
+		end
+		if (hrp.Position - CultConfig.TRACK.Center).Magnitude > 130 then
+			AutoCultivation.sprintingNow = false
+			AutoCultivation.setStatus("อยู่นอกโรงฝึก (ไปที่ลู่วิ่ง หรือเลือก วิ่งทุกที่)")
+			task.wait(0.8)
+			return
+		end
+		local wps = AutoCultivation.trackWaypoints
+		local wp = wps[AutoCultivation.trackIndex]
+		local wpDistXZ = Vector3.new(wp.X - hrp.Position.X, 0, wp.Z - hrp.Position.Z).Magnitude
+		if wpDistXZ > 35 then
+			local bestIdx, bestD = 1, math.huge
+			for idx, p in ipairs(wps) do
+				local d = Vector3.new(p.X - hrp.Position.X, 0, p.Z - hrp.Position.Z).Magnitude
+				if d < bestD then
+					bestD = d
+					bestIdx = idx
+				end
+			end
+			AutoCultivation.trackIndex = bestIdx
+			wp = wps[bestIdx]
+			wpDistXZ = bestD
+		end
+		if wpDistXZ <= 5.5 then
+			AutoCultivation.trackIndex = (AutoCultivation.trackIndex % #wps) + 1
+			wp = wps[AutoCultivation.trackIndex]
+		end
+		AutoCultivation.sprintingNow = true
+		hum:MoveTo(Vector3.new(wp.X, hrp.Position.Y, wp.Z))
+		AutoCultivation.setStatus(CultConfig.onTrack(hrp.Position) and "วิ่งลู่วิ่ง (พละกำลัง + ว่องไว)" or "กำลังวิ่งเข้าสู่ลู่วิ่ง...")
+		task.wait(0.15)
+	else
+		if hum.Sit or hum.SeatPart then
+			AutoCultivation.sprintingNow = false
+			AutoCultivation.setStatus("ลงจากพาหนะก่อน (ขี่ม้าไม่นับวิ่ง)")
+			task.wait(0.5)
+			return
+		end
+		if not AutoCultivation.freeOrigin or (hrp.Position - AutoCultivation.freeOrigin).Magnitude > 45 then
+			AutoCultivation.freeOrigin = hrp.Position
+			AutoCultivation.freeAngle = 0
+		end
+		local orig = AutoCultivation.freeOrigin
+		local target = Vector3.new(orig.X + math.cos(AutoCultivation.freeAngle) * 14, hrp.Position.Y, orig.Z + math.sin(AutoCultivation.freeAngle) * 14)
+		if Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z).Magnitude <= 4.5 then
+			AutoCultivation.freeAngle = (AutoCultivation.freeAngle + math.pi / 4) % (math.pi * 2)
+			target = Vector3.new(orig.X + math.cos(AutoCultivation.freeAngle) * 14, hrp.Position.Y, orig.Z + math.sin(AutoCultivation.freeAngle) * 14)
+		end
+		AutoCultivation.sprintingNow = true
+		hum:MoveTo(target)
+		AutoCultivation.setStatus("กำลังวิ่งวนสะสมระยะ (พละกำลัง)")
+		task.wait(0.15)
+	end
+end
+
+-- =========================================================
+-- [MODULE 6] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 18)
 -- =========================================================
 local function stopAll()
 	if not running then
@@ -1063,6 +1403,7 @@ local function stopAll()
 	table.clear(threads)
 	OreESP.clearAll()
 	HorseStamina.clearAll()
+	AutoCultivation.sprintingNow = false
 	if menuTile and menuTile.Parent then
 		menuTile:Destroy()
 	end
@@ -1088,7 +1429,7 @@ local panel = make("Frame", {
 	Name = "MainPanel",
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(344, 460),
+	Size = UDim2.fromOffset(360, 466),
 	BackgroundColor3 = Color.WoodDeep,
 	BorderSizePixel = 0,
 	Visible = false,
@@ -1229,10 +1570,11 @@ local function createTab(id, order, labelText, tabCount)
 	return page
 end
 
-local autoPage = createTab("auto", 1, "🍚 กิน", 4)
-local espPage = createTab("esp", 2, "💎 แร่", 4)
-local horsePage = createTab("horse", 3, "🐎 ม้า", 4)
-local minerPage = createTab("miner", 4, "⛏️ ขุด", 4)
+local autoPage = createTab("auto", 1, "🍚กิน", 5)
+local espPage = createTab("esp", 2, "💎แร่", 5)
+local horsePage = createTab("horse", 3, "🐎ม้า", 5)
+local minerPage = createTab("miner", 4, "⛏️ขุด", 5)
+local cultPage = createTab("cult", 5, "🥋ฝึก", 5)
 
 local function selectTab(id)
 	for tid, t in pairs(tabs) do
@@ -1822,6 +2164,143 @@ make("TextLabel", {
 	TextColor3 = Color.IvoryDim,
 }, minerPage)
 
+-- Tab 5 UI: AutoCultivation
+local cultStatusCard = make("Frame", {
+	LayoutOrder = 1,
+	Size = UDim2.new(1, 0, 0, 56),
+	BackgroundColor3 = Color.Wood,
+	BorderSizePixel = 0,
+}, cultPage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, cultStatusCard)
+ThaiUI.stroke(cultStatusCard, Color.WoodLine, 1, 0.25)
+
+local cultStrainLbl = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 6),
+	Size = UDim2.new(1, -20, 0, 15),
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "ความล้า 0% · บาดเจ็บ 0%",
+	TextSize = 11,
+	TextColor3 = Color.IvoryDim,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, cultStatusCard)
+
+local cultStatusLbl = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 24),
+	Size = UDim2.new(1, -20, 0, 22),
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = AutoCultivation.statusText,
+	TextSize = 13,
+	TextColor3 = Color.GoldBright,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, cultStatusCard)
+
+local toggleCultBtn = make("TextButton", {
+	LayoutOrder = 2,
+	Size = UDim2.new(1, 0, 0, 38),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.Heading,
+	TextSize = 15,
+	TextColor3 = Color.Ivory,
+}, cultPage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleCultBtn)
+local cultStroke = ThaiUI.stroke(toggleCultBtn, Color.Gold, 1.2, 0.35)
+
+local cultModeGrid = make("Frame", {
+	LayoutOrder = 3,
+	Size = UDim2.new(1, 0, 0, 62),
+	BackgroundTransparency = 1,
+}, cultPage)
+make("UIGridLayout", {
+	CellSize = UDim2.new(0.5, -3, 0, 28),
+	CellPadding = UDim2.fromOffset(6, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, cultModeGrid)
+
+local cultModeBtns = {}
+for idx, entry in ipairs({
+	{ id = "Strength", label = "💪 พลังหมัด (ต่อย)" },
+	{ id = "Durability", label = "🛡️ ความทนทาน (ซุง)" },
+	{ id = "TrackRun", label = "🏃 วิ่งลู่ (แรง+ไว)" },
+	{ id = "FreeRun", label = "💨 วิ่งทุกที่ (พละกำลัง)" },
+}) do
+	local b = make("TextButton", {
+		LayoutOrder = idx,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = entry.label,
+		TextSize = 11,
+		TextColor3 = Color.Ivory,
+	}, cultModeGrid)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+	cultModeBtns[entry.id] = b
+end
+
+local cultOptRow = make("Frame", {
+	LayoutOrder = 4,
+	Size = UDim2.new(1, 0, 0, 30),
+	BackgroundTransparency = 1,
+}, cultPage)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, cultOptRow)
+
+local cultRestBtn = make("TextButton", {
+	LayoutOrder = 1,
+	Size = UDim2.new(0.5, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 11,
+	TextColor3 = Color.Ivory,
+}, cultOptRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, cultRestBtn)
+
+local cultPromoteBtn = make("TextButton", {
+	LayoutOrder = 2,
+	Size = UDim2.new(0.5, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 11,
+	TextColor3 = Color.Ivory,
+}, cultOptRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, cultPromoteBtn)
+
+makeStepperRow(cultPage, 5, "พักอัตโนมัติเมื่อล้าถึง", "%", 40, 90, 5,
+	function() return CULT_CFG.REST_AT_PCT end,
+	function(v) CULT_CFG.REST_AT_PCT = v end
+)
+
+local cultNavBtn = make("TextButton", {
+	LayoutOrder = 6,
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundColor3 = Color.WoodLight,
+	BorderSizePixel = 0,
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "📍 นำทางไปโรงฝึกวิชากาย",
+	TextSize = 11,
+	TextColor3 = Color.GoldPale,
+}, cultPage)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, cultNavBtn)
+
+make("TextLabel", {
+	LayoutOrder = 7,
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundTransparency = 1,
+	TextWrapped = true,
+	FontFace = ThaiUI.Font.Body,
+	Text = "พักอัตโนมัติที่จุดพักฟื้นกันสลบ 3 นาที · วิ่งลู่ได้ทั้งพละกำลัง+ว่องไว",
+	TextSize = 10,
+	TextColor3 = Color.IvoryDim,
+}, cultPage)
+
 -- Slot #18 tile in MainMenu
 menuTile = make("TextButton", {
 	Name = "Item_" .. MENU_KEY,
@@ -1979,10 +2458,34 @@ refreshUI = function()
 		b.TextColor3 = active and Color.Ivory or Color.IvoryDim
 	end
 
+	local fat = math.floor((AutoCultivation.state and AutoCultivation.state.fatigue) or 0)
+	local inj = math.floor((AutoCultivation.state and AutoCultivation.state.injury) or 0)
+	cultStrainLbl.Text = string.format("ความล้า %d%% · บาดเจ็บ %d%%", fat, inj)
+	cultStatusLbl.Text = AutoCultivation.statusText
+	if CULT_CFG.ENABLED then
+		toggleCultBtn.BackgroundColor3 = Color.Jade
+		cultStroke.Color = Color.JadeBright
+		toggleCultBtn.Text = "● ออโต้ฝึกวิชากาย: เปิดใช้งาน"
+	else
+		toggleCultBtn.BackgroundColor3 = Color.Oxblood
+		cultStroke.Color = Color.OxbloodBright
+		toggleCultBtn.Text = "○ ออโต้ฝึกวิชากาย: ปิดอยู่"
+	end
+	for mid, b in pairs(cultModeBtns) do
+		local active = (CULT_CFG.MODE == mid)
+		b.BackgroundColor3 = active and Color.GoldDim or Color.Wood
+		b.TextColor3 = active and Color.Ivory or Color.IvoryDim
+	end
+	cultRestBtn.BackgroundColor3 = CULT_CFG.AUTO_REST and Color.Indigo or Color.WoodLight
+	cultRestBtn.Text = CULT_CFG.AUTO_REST and "พักกันสลบ: เปิด" or "พักกันสลบ: ปิด"
+	cultPromoteBtn.BackgroundColor3 = CULT_CFG.AUTO_PROMOTE and Color.Indigo or Color.WoodLight
+	cultPromoteBtn.Text = CULT_CFG.AUTO_PROMOTE and "ออโต้เลื่อนขั้น: เปิด" or "ออโต้เลื่อนขั้น: ปิด"
+
 	local activeCount = (AUTO_CFG.ENABLED and 1 or 0)
 		+ (ESP_CFG.ENABLED and 1 or 0)
 		+ (HORSE_CFG.ENABLED and 1 or 0)
 		+ (MINER_CFG.ENABLED and 1 or 0)
+		+ (CULT_CFG.ENABLED and 1 or 0)
 	tileBadge.Visible = activeCount > 0
 	tileBadge.Text = activeCount .. " ON"
 end
@@ -2139,6 +2642,76 @@ table.insert(connections, clearMinerBlBtn.Activated:Connect(function()
 	AutoMiner.setStatus("รีเซ็ตรายการข้ามแล้ว")
 end))
 
+-- AutoCultivation connections & listeners
+table.insert(connections, toggleCultBtn.Activated:Connect(function()
+	CULT_CFG.ENABLED = not CULT_CFG.ENABLED
+	AutoCultivation.freeOrigin = nil
+	if CULT_CFG.ENABLED then
+		AutoCultivation.fetchState()
+	else
+		AutoCultivation.sprintingNow = false
+		AutoCultivation.isResting = false
+		local _, hum, hrp = AutoMiner.getCharParts()
+		if hum and hrp then
+			hum:MoveTo(hrp.Position)
+			hum.WalkSpeed = 16
+		end
+		AutoCultivation.statusText = "ปิดอยู่"
+	end
+	refreshUI()
+end))
+for mid, b in pairs(cultModeBtns) do
+	table.insert(connections, b.Activated:Connect(function()
+		CULT_CFG.MODE = mid
+		AutoCultivation.freeOrigin = nil
+		refreshUI()
+	end))
+end
+table.insert(connections, cultRestBtn.Activated:Connect(function()
+	CULT_CFG.AUTO_REST = not CULT_CFG.AUTO_REST
+	if not CULT_CFG.AUTO_REST then
+		AutoCultivation.isResting = false
+	end
+	refreshUI()
+end))
+table.insert(connections, cultPromoteBtn.Activated:Connect(function()
+	CULT_CFG.AUTO_PROMOTE = not CULT_CFG.AUTO_PROMOTE
+	refreshUI()
+end))
+table.insert(connections, cultNavBtn.Activated:Connect(function()
+	if MenuCommand then
+		MenuCommand:Fire("nav:" .. CultConfig.POI_ID)
+	end
+end))
+table.insert(connections, CultEvent.OnClientEvent:Connect(function(kind, data)
+	if kind == "state" and type(data) == "table" then
+		AutoCultivation.state = data
+		refreshUI()
+	elseif kind == "brace_begin" then
+		AutoCultivation.isBracing = true
+	elseif kind == "brace_end" then
+		AutoCultivation.isBracing = false
+	elseif kind == "ram" and type(data) == "table" and data.who == LocalPlayer then
+		if CULT_CFG.ENABLED and CULT_CFG.MODE == "Durability" and type(data.at) == "number" then
+			local delaySec = math.max(0, data.at - workspace:GetServerTimeNow())
+			task.delay(delaySec, function()
+				if running and CULT_CFG.ENABLED and CULT_CFG.MODE == "Durability" then
+					CultEvent:FireServer("brace")
+				end
+			end)
+		end
+	end
+end))
+table.insert(connections, RunService.Heartbeat:Connect(function()
+	if not running or not CULT_CFG.ENABLED or not AutoCultivation.sprintingNow then
+		return
+	end
+	local _, hum = AutoMiner.getCharParts()
+	if hum and not hum.Sit and not hum.SeatPart then
+		hum.WalkSpeed = CULT_CFG.SPRINT_SPEED
+	end
+end))
+
 local function onStatChanged()
 	refreshUI()
 	AutoConsume.evaluateAndConsume()
@@ -2178,5 +2751,11 @@ end))
 table.insert(threads, task.spawn(function()
 	while running do
 		AutoMiner.stepLoop()
+	end
+end))
+
+table.insert(threads, task.spawn(function()
+	while running do
+		AutoCultivation.stepLoop()
 	end
 end))
