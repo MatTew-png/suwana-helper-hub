@@ -52,6 +52,33 @@ local function make(className: string, props: { [string]: any }, parent: Instanc
 	return obj
 end
 
+local function randRange(minV: number, maxV: number): number
+	return minV + math.random() * (maxV - minV)
+end
+
+local function smoothFace(hrp: BasePart, lookVec: Vector3, duration: number)
+	local flat = Vector3.new(lookVec.X, 0, lookVec.Z)
+	if flat.Magnitude < 0.01 then
+		return
+	end
+	local targetCF = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit)
+	local startRot = hrp.CFrame.Rotation
+	local endRot = targetCF.Rotation
+	local t0 = os.clock()
+	while (os.clock() - t0) < duration do
+		if not hrp.Parent then
+			return
+		end
+		local alpha = math.clamp((os.clock() - t0) / duration, 0, 1)
+		local eased = alpha * alpha * (3 - 2 * alpha)
+		hrp.CFrame = CFrame.new(hrp.Position) * startRot:Lerp(endRot, eased)
+		RunService.RenderStepped:Wait()
+	end
+	if hrp.Parent then
+		hrp.CFrame = CFrame.new(hrp.Position) * endRot
+	end
+end
+
 function AutoFishing.new(overrides: { [string]: any }?)
 	local cfg = table.clone(DEFAULT_CONFIG) :: any
 	if overrides then
@@ -379,24 +406,23 @@ function AutoFishing:sellAllFishNow(): boolean
 
 	local _, _, hrp = self:getCharParts()
 	if hrp and self.sellSpot then
-		local look = self.sellSpot.LookVector
-		local flat = Vector3.new(look.X, 0, look.Z)
-		if flat.Magnitude > 0.01 then
-			hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit)
-		end
+		smoothFace(hrp, self.sellSpot.LookVector, 0.24)
 	end
 
-	self:setStatus("กำลังขายปลาทั้งหมด...")
+	-- Natural brief pause before interacting with the Fish Buyer NPC
+	task.wait(randRange(0.35, 0.55))
+	self:setStatus("เปิดหน้าร้านรับซื้อปลา...")
 	local prevOpenAt = self.lastBuyerAt
 	if hrp then
 		self:triggerNearestBuyerPrompt(hrp.Position)
 	end
 
-	-- Wait briefly for FishBuyer.Open payload so SellAll has exact count & total
+	-- Wait for FishBuyer.Open payload + smooth UI open animation
 	local t0 = os.clock()
-	while (os.clock() - t0) < 1.2 and self.lastBuyerAt == prevOpenAt do
+	while (os.clock() - t0) < 1.5 and self.lastBuyerAt == prevOpenAt do
 		task.wait(0.08)
 	end
+	task.wait(randRange(0.45, 0.7))
 
 	local payload: any = nil
 	if self.lastBuyerData and type(self.lastBuyerData.fish) == "table" and #self.lastBuyerData.fish > 0 then
@@ -411,27 +437,23 @@ function AutoFishing:sellAllFishNow(): boolean
 		}
 	end
 
+	self:setStatus(string.format("กำลังขายปลา %d ตัว...", payload.count))
 	pcall(function()
 		self.buyerTrade:InvokeServer("SellAll", payload)
 	end)
 
-	-- Close FishBuyerGui cleanly if prompt opened it
-	task.wait(0.25)
+	-- Let sell toast & coin animation play cleanly before closing UI
+	task.wait(randRange(0.6, 0.85))
 	pcall(function()
-		local buyerGui = PlayerGui:FindFirstChild("FishBuyerGui")
-		if buyerGui and buyerGui:IsA("ScreenGui") then
-			for _, c in ipairs(buyerGui:GetChildren()) do
-				if c:IsA("GuiObject") then
-					c.Visible = false
-				end
-			end
-		end
+		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Escape, false, game)
+		task.wait(0.07)
+		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Escape, false, game)
 	end)
 
-	-- Request fresh bag sync
+	-- Request fresh bag sync and pause naturally before walking back
 	self.bagAction:FireServer("ready")
-	task.wait(0.45)
-	self:setStatus("ขายปลาเรียบร้อย → กลับจุดตกปลา")
+	task.wait(randRange(0.45, 0.65))
+	self:setStatus("ขายปลาเรียบร้อย → เดินกลับจุดตกปลา")
 	return true
 end
 
@@ -537,6 +559,8 @@ function AutoFishing:playReelMinigame()
 	local smoothFishV = 0
 	local smoothZoneV = 0
 	local prevTime = startAt
+	local lastToggleAt = 0
+	local nextMinHold = 0.1
 	local trackObj: GuiObject? = nil
 	local zoneBar: GuiObject? = nil
 	local fishMarker: GuiObject? = nil
@@ -563,18 +587,18 @@ function AutoFishing:playReelMinigame()
 		if trackObj and zoneBar and fishMarker and zoneBar.Visible and fishMarker.Visible and trackObj.AbsoluteSize.Y > 40 then
 			if not lockedReported then
 				lockedReported = true
-				self:setStatus("กำลังดึงปลา (ล็อกโซน ✓)")
+				self:setStatus("กำลังดึงปลา (ล็อกโซนสมูท ✓)")
 			end
 
 			local trackTop = trackObj.AbsolutePosition.Y
 			local trackH = trackObj.AbsoluteSize.Y
 
-			-- Normalized [0 = top, 1 = bottom] coordinates (resolution-independent)
+			-- Normalized [0 = top, 1 = bottom] coordinates
 			local zoneN = (zoneBar.AbsolutePosition.Y + zoneBar.AbsoluteSize.Y * 0.5 - trackTop) / trackH
 			local fishN = (fishMarker.AbsolutePosition.Y + fishMarker.AbsoluteSize.Y * 0.5 - trackTop) / trackH
 
-			-- Fast low-lag EMA velocity filter (~26ms time constant)
-			local alpha = 1 - math.exp(-dt * 38)
+			-- Smooth velocity filter (~32ms time constant)
+			local alpha = 1 - math.exp(-dt * 32)
 			if prevFishN ~= nil and prevZoneN ~= nil then
 				local rawFishV = math.clamp((fishN - prevFishN) / dt, -4.5, 4.5)
 				local rawZoneV = math.clamp((zoneN - prevZoneN) / dt, -4.5, 4.5)
@@ -584,28 +608,43 @@ function AutoFishing:playReelMinigame()
 			prevFishN = fishN
 			prevZoneN = zoneN
 
-			-- Edge clamp behavior: stop bouncing at floor/ceiling extremes
 			local halfZoneN = (zoneBar.AbsoluteSize.Y * 0.5) / trackH
-			local minCenter = halfZoneN + 0.008
-			local maxCenter = 1 - halfZoneN - 0.008
-			local targetN = math.clamp(fishN + smoothFishV * 0.055, minCenter, maxCenter)
+			local minCenter = halfZoneN + 0.01
+			local maxCenter = 1 - halfZoneN - 0.01
+			local targetN = math.clamp(fishN + smoothFishV * 0.05, minCenter, maxCenter)
 
-			-- Tuned second-order sliding-mode switching curve (low-lag braking for snappy rods)
-			local brakingN = zoneN + smoothZoneV * 0.14 + (smoothZoneV * math.abs(smoothZoneV)) * 0.095
-			local err = brakingN - targetN -- > 0 means zone is BELOW target -> hold mouse to move UP
+			-- Second-order braking curve with generous comfort deadband inside the green zone
+			local brakingN = zoneN + smoothZoneV * 0.14 + (smoothZoneV * math.abs(smoothZoneV)) * 0.09
+			local err = brakingN - targetN
+			local comfortBand = math.clamp(halfZoneN * 0.24, 0.025, 0.075)
+			local nearEscape = math.abs(fishN - zoneN) > (halfZoneN * 0.72)
 
+			local desiredHold: boolean? = nil
 			if fishN <= minCenter + 0.015 then
-				self:setMouseHeld(true)
+				desiredHold = true
 			elseif fishN >= maxCenter - 0.015 and zoneN >= maxCenter - 0.04 and smoothZoneV >= -0.15 then
-				self:setMouseHeld(false)
-			elseif err > 0.005 then
-				self:setMouseHeld(true)
-			elseif err < -0.005 then
-				self:setMouseHeld(false)
+				desiredHold = false
+			elseif err > comfortBand then
+				desiredHold = true
+			elseif err < -comfortBand then
+				desiredHold = false
+			end
+
+			-- Rate-limit press/release cadence to smooth human-paced taps (95-135ms normal, 45ms emergency)
+			if desiredHold ~= nil and desiredHold ~= self.mouseHeld then
+				local minGap = if nearEscape then 0.045 else nextMinHold
+				if (now - lastToggleAt) >= minGap then
+					self:setMouseHeld(desiredHold)
+					lastToggleAt = now
+					nextMinHold = randRange(0.095, 0.135)
+				end
 			end
 		else
 			self:setStatus("กำลังดึงปลา (Fallback ⚠)")
-			self:setMouseHeld(not self.bridge.inZone)
+			if (now - lastToggleAt) >= 0.12 then
+				self:setMouseHeld(not self.bridge.inZone)
+				lastToggleAt = now
+			end
 		end
 
 		RunService.RenderStepped:Wait()
@@ -645,11 +684,14 @@ function AutoFishing:stepLoop()
 				return
 			end
 		end
-		-- Face water direction saved in FishingSpot
-		local look = self.fishingSpot.LookVector
-		local flat = Vector3.new(look.X, 0, look.Z)
-		if flat.Magnitude > 0.01 then
-			hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit)
+		-- Smoothly turn toward water direction saved in FishingSpot
+		local curLook = hrp.CFrame.LookVector
+		local targetLook = self.fishingSpot.LookVector
+		local flatCur = Vector3.new(curLook.X, 0, curLook.Z)
+		local flatTgt = Vector3.new(targetLook.X, 0, targetLook.Z)
+		if flatCur.Magnitude > 0.01 and flatTgt.Magnitude > 0.01 and flatCur.Unit:Dot(flatTgt.Unit) < 0.96 then
+			smoothFace(hrp, flatTgt, 0.24)
+			task.wait(randRange(0.2, 0.35))
 		end
 	end
 
@@ -665,13 +707,14 @@ function AutoFishing:stepLoop()
 	-- 4) Handle reel minigame immediately if already in reel state
 	if state == "reel" then
 		self:playReelMinigame()
-		task.wait(0.6)
+		task.wait(randRange(0.75, 1.15))
 		return
 	end
 
-	-- 5) Handle bite immediately
+	-- 5) Handle bite with natural reaction delay (well inside 3s BiteWindow)
 	if state == "bite" then
-		self:setStatus("ปลากินเบ็ด! กดดึงทันที")
+		self:setStatus("ปลากินเบ็ด! กดดึง...")
+		task.wait(randRange(0.16, 0.30))
 		self:clickOnce()
 		task.wait(0.25)
 		return
@@ -681,7 +724,7 @@ function AutoFishing:stepLoop()
 	if not state or state == "idle" or state == "catching" then
 		if state == "catching" then
 			self:setStatus("จับปลาสำเร็จ!")
-			task.wait(0.7)
+			task.wait(randRange(0.85, 1.25))
 			return
 		end
 
@@ -689,8 +732,9 @@ function AutoFishing:stepLoop()
 			self.onRequestClosePanel()
 		end
 
-		local targetPower = math.clamp(self.config.CAST_POWER / 100, 0.2, 0.98)
-		self:setStatus(string.format("ง้างเบ็ด (%d%%)...", self.config.CAST_POWER))
+		local jitteredPower = self.config.CAST_POWER + randRange(-3, 3)
+		local targetPower = math.clamp(jitteredPower / 100, 0.2, 0.98)
+		self:setStatus(string.format("ง้างเบ็ด (%d%%)...", math.floor(targetPower * 100 + 0.5)))
 		self:setMouseHeld(true)
 
 		local castT0 = os.clock()
@@ -705,7 +749,7 @@ function AutoFishing:stepLoop()
 			task.wait(0.03)
 		end
 		self:setMouseHeld(false)
-		task.wait(0.45)
+		task.wait(randRange(0.5, 0.7))
 
 		-- Wait for bite
 		self:setStatus("รอปลากินเบ็ด...")
@@ -714,8 +758,9 @@ function AutoFishing:stepLoop()
 			local s = self.bridge.state
 			if s == "bite" then
 				self:setStatus("ปลากินเบ็ด! กดดึง!")
+				task.wait(randRange(0.16, 0.30))
 				self:clickOnce()
-				task.wait(0.2)
+				task.wait(0.22)
 				break
 			elseif s == "reel" then
 				break
