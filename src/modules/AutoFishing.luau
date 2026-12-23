@@ -436,79 +436,94 @@ function AutoFishing:sellAllFishNow(): boolean
 end
 
 -- Locate vertical green catch zone & fish indicator inside PlayerGui.FishingGui
-function AutoFishing:findReelElements(): (GuiObject?, GuiObject?)
+function AutoFishing:findReelElements(): (GuiObject?, GuiObject?, GuiObject?)
 	local fg = PlayerGui:FindFirstChild("FishingGui")
 	if not fg then
-		return nil, nil
+		return nil, nil, nil
 	end
 
 	local bestTrack: GuiObject? = nil
 	local bestZone: GuiObject? = nil
 	local bestFish: GuiObject? = nil
+	local bestTrackX = math.huge
 
 	for _, desc in ipairs(fg:GetDescendants()) do
 		if desc:IsA("GuiObject") and desc.Visible then
 			local sz = desc.AbsoluteSize
-			if sz.Y >= 110 and sz.X >= 14 and sz.X <= 80 then
-				-- Look inside this tall vertical track for green zone + fish marker
+			-- Catch track is tall & wider than the thin right-side progress bar
+			if sz.Y >= 100 and sz.X >= 18 and sz.X <= 90 then
 				local zone: GuiObject? = nil
 				local fish: GuiObject? = nil
-				local siblings: { GuiObject } = {}
+				local bestFishScore = -1
 
-				for _, child in ipairs(desc:GetChildren()) do
-					if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.Y >= 6 then
-						table.insert(siblings, child)
+				for _, sub in ipairs(desc:GetDescendants()) do
+					if sub:IsA("GuiObject") and sub.Visible then
+						local ssz = sub.AbsoluteSize
+						local lname = string.lower(sub.Name)
+						local c = sub.BackgroundColor3
+						local isGreen = (c.G > c.R + 0.06) and (c.G > 0.30) and sub.BackgroundTransparency < 0.9
+						local nameIsZone = (string.find(lname, "zone") ~= nil) or (string.find(lname, "catch") ~= nil) or (string.find(lname, "green") ~= nil)
+
+						if (isGreen or nameIsZone) and ssz.Y >= 20 and ssz.Y < sz.Y * 0.85 and ssz.X >= sz.X * 0.4 then
+							if not zone or ssz.Y > zone.AbsoluteSize.Y then
+								zone = sub
+							end
+						end
 					end
 				end
 
-				if #siblings >= 2 then
-					for _, child in ipairs(siblings) do
-						local c = child.BackgroundColor3
-						local isGreen = (c.G > c.R + 0.08) and (c.G > 0.35) and child.BackgroundTransparency < 0.85
-						if isGreen and child.AbsoluteSize.Y >= 24 and child.AbsoluteSize.Y < sz.Y * 0.85 then
-							zone = child
-						end
-					end
-
-					if zone then
-						-- Fish marker is the sibling with smaller height (ImageLabel or white marker Frame)
-						local smallestY = math.huge
-						for _, child in ipairs(siblings) do
-							if child ~= zone and child.AbsoluteSize.Y < sz.Y * 0.45 then
-								if child:IsA("ImageLabel") or child.AbsoluteSize.Y < smallestY then
-									smallestY = child.AbsoluteSize.Y
-									fish = child
-									if child:IsA("ImageLabel") then
-										break
+				if zone then
+					for _, sub in ipairs(desc:GetDescendants()) do
+						if sub:IsA("GuiObject") and sub.Visible and sub ~= zone and not sub:IsDescendantOf(zone) then
+							local ssz = sub.AbsoluteSize
+							if ssz.Y >= 6 and ssz.Y <= sz.Y * 0.30 and ssz.X >= 6 then
+								local lname = string.lower(sub.Name)
+								local score = 0
+								if string.find(lname, "fish") or string.find(lname, "target") or string.find(lname, "marker") then
+									score += 100
+								end
+								if sub:IsA("ImageLabel") then
+									score += 40
+								elseif sub:IsA("TextLabel") and (sub.Text ~= "") then
+									score += 35
+								else
+									local c = sub.BackgroundColor3
+									if sub.BackgroundTransparency < 0.8 and c.R > 0.7 and c.G > 0.7 and c.B > 0.7 then
+										score += 25
 									end
+								end
+								if score > bestFishScore then
+									bestFishScore = score
+									fish = sub
 								end
 							end
 						end
 					end
+				end
 
-					if zone and fish then
-						bestTrack = desc
-						bestZone = zone
-						bestFish = fish
-						break
-					end
+				-- Prefer leftmost valid track (catch track is left of progress bar)
+				if zone and fish and desc.AbsolutePosition.X < bestTrackX then
+					bestTrackX = desc.AbsolutePosition.X
+					bestTrack = desc
+					bestZone = zone
+					bestFish = fish
 				end
 			end
 		end
 	end
 
-	if bestTrack then
-		return bestZone, bestFish
-	end
-	return nil, nil
+	return bestTrack, bestZone, bestFish
 end
 
 function AutoFishing:playReelMinigame()
-	self:setStatus("กำลังเล่นมินิเกมดึงปลา...")
+	self:setStatus("กำลังดึงปลา (PD Lock)...")
 	local startAt = os.clock()
-	local prevFishY: number? = nil
-	local prevZoneY: number? = nil
+	local prevFishN: number? = nil
+	local prevZoneN: number? = nil
+	local smoothFishV = 0
+	local smoothZoneV = 0
 	local prevTime = startAt
+	local trackObj: GuiObject? = nil
 	local zoneBar: GuiObject? = nil
 	local fishMarker: GuiObject? = nil
 
@@ -517,35 +532,58 @@ function AutoFishing:playReelMinigame()
 			break
 		end
 
-		if not zoneBar or not zoneBar.Parent or not fishMarker or not fishMarker.Parent then
-			zoneBar, fishMarker = self:findReelElements()
+		if not trackObj or not trackObj.Parent or not zoneBar or not zoneBar.Parent or not fishMarker or not fishMarker.Parent then
+			trackObj, zoneBar, fishMarker = self:findReelElements()
+			prevFishN = nil
+			prevZoneN = nil
+			smoothFishV = 0
+			smoothZoneV = 0
 		end
 
 		local now = os.clock()
-		local dt = math.max(0.008, now - prevTime)
+		local dt = math.clamp(now - prevTime, 0.004, 0.05)
 		prevTime = now
 
-		if zoneBar and fishMarker and zoneBar.Visible and fishMarker.Visible then
-			local zoneY = zoneBar.AbsolutePosition.Y + zoneBar.AbsoluteSize.Y * 0.5
-			local fishY = fishMarker.AbsolutePosition.Y + fishMarker.AbsoluteSize.Y * 0.5
+		if trackObj and zoneBar and fishMarker and zoneBar.Visible and fishMarker.Visible and trackObj.AbsoluteSize.Y > 40 then
+			local trackTop = trackObj.AbsolutePosition.Y
+			local trackH = trackObj.AbsoluteSize.Y
 
-			local fishVel = if prevFishY then (fishY - prevFishY) / dt else 0
-			local zoneVel = if prevZoneY then (zoneY - prevZoneY) / dt else 0
-			prevFishY = fishY
-			prevZoneY = zoneY
+			-- Normalized [0 = top, 1 = bottom] coordinates (resolution-independent)
+			local zoneN = (zoneBar.AbsolutePosition.Y + zoneBar.AbsoluteSize.Y * 0.5 - trackTop) / trackH
+			local fishN = (fishMarker.AbsolutePosition.Y + fishMarker.AbsoluteSize.Y * 0.5 - trackTop) / trackH
 
-			-- PD predictive lock: smaller Y = higher on screen (hold mouse = move UP)
-			local predFishY = fishY + math.clamp(fishVel, -600, 600) * 0.075
-			local predZoneY = zoneY + math.clamp(zoneVel, -600, 600) * 0.055
-			local deadband = math.max(2, zoneBar.AbsoluteSize.Y * 0.06)
+			-- Low-pass EMA velocity filter eliminates 1-pixel quantization jitter
+			local alpha = 1 - math.exp(-dt * 20)
+			if prevFishN ~= nil and prevZoneN ~= nil then
+				local rawFishV = math.clamp((fishN - prevFishN) / dt, -4, 4)
+				local rawZoneV = math.clamp((zoneN - prevZoneN) / dt, -4, 4)
+				smoothFishV = smoothFishV + (rawFishV - smoothFishV) * alpha
+				smoothZoneV = smoothZoneV + (rawZoneV - smoothZoneV) * alpha
+			end
+			prevFishN = fishN
+			prevZoneN = zoneN
 
-			if predFishY < predZoneY - deadband then
+			-- Edge clamp behavior: stop bouncing at floor/ceiling extremes
+			local halfZoneN = (zoneBar.AbsoluteSize.Y * 0.5) / trackH
+			local minCenter = halfZoneN + 0.01
+			local maxCenter = 1 - halfZoneN - 0.01
+			local targetN = math.clamp(fishN + smoothFishV * 0.08, minCenter, maxCenter)
+
+			-- Second-order sliding-mode braking (linear + quadratic stopping distance)
+			local brakingN = zoneN + smoothZoneV * 0.22 + (smoothZoneV * math.abs(smoothZoneV)) * 0.14
+			local err = brakingN - targetN -- > 0 means zone is BELOW target -> hold mouse to move UP
+
+			if fishN <= minCenter + 0.015 then
 				self:setMouseHeld(true)
-			elseif predFishY > predZoneY + deadband then
+			elseif fishN >= maxCenter - 0.015 and zoneN >= maxCenter - 0.03 and smoothZoneV >= -0.05 then
+				self:setMouseHeld(false)
+			elseif err > 0.008 then
+				self:setMouseHeld(true)
+			elseif err < -0.008 then
 				self:setMouseHeld(false)
 			end
 		else
-			-- Fallback pulse if UI layout differs
+			-- Safe fallback if FishingGui structure wasn't detected yet
 			self:setMouseHeld(not self.bridge.inZone)
 		end
 
