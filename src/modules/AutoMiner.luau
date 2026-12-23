@@ -21,6 +21,7 @@ AutoMiner.__index = AutoMiner
 export type Config = {
 	ENABLED: boolean,
 	WALK_TO_ORE: boolean,       -- true = เดินหาแร่ออโต้ | false = ช่วยขุดเฉพาะก้อนใกล้ตัว
+	PRIORITY_MODE: string,      -- "RareFirst" | "Nearest"
 	REGION_FILTER: string,      -- "All" | "RedCliff" | "Cave"
 	SEARCH_RADIUS: number,      -- รัศมีค้นหาก้อนแร่ (studs)
 	MAX_Y_DIFF: number,         -- ความต่างความสูงสูงสุดของเป้าหมาย (กันเดินชนผาข้ามชั้น)
@@ -35,6 +36,7 @@ export type Config = {
 local DEFAULT_CONFIG: Config = {
 	ENABLED = false,
 	WALK_TO_ORE = true,
+	PRIORITY_MODE = "RareFirst",
 	REGION_FILTER = "RedCliff",
 	SEARCH_RADIUS = 180,
 	MAX_Y_DIFF = 26,
@@ -47,6 +49,8 @@ local DEFAULT_CONFIG: Config = {
 }
 
 local RADIAL_ANGLES = { 0, 45, 90, 135, 180, 225, 270, 315 }
+local RARITY_RANK: { [string]: number } = { common = 1, uncommon = 2, rare = 3, epic = 4 }
+local TIER_RANK: { [string]: number } = { legendary = 5, mythic = 6 }
 
 local function make(className: string, props: { [string]: any }, parent: Instance?): any
 	local obj = Instance.new(className)
@@ -305,9 +309,24 @@ function AutoMiner:sidestepUnstuck(char: Model, hum: Humanoid, hrp: BasePart)
 	task.wait(0.35)
 end
 
+function AutoMiner:getOrePriority(oreId: string?): number
+	if type(oreId) ~= "string" then
+		return 0
+	end
+	local info = self.oreConfig.Ores[oreId]
+	if not info then
+		return 0
+	end
+	local rank = (info.tier and TIER_RANK[info.tier]) or (info.rarity and RARITY_RANK[info.rarity]) or 1
+	local value = tonumber(info.value) or 0
+	return rank * 100000 + value
+end
+
 function AutoMiner:findNearestCandidate(origin: Vector3, pickaxeLevel: number, maxDist: number): Model?
 	local bestNode: Model? = nil
+	local bestPriority = -1
 	local bestScore = math.huge
+	local rareFirst = (self.config.PRIORITY_MODE == "RareFirst")
 
 	for inst in pairs(self.trackedNodes) do
 		if self:isNodeMineable(inst, pickaxeLevel) then
@@ -316,7 +335,14 @@ function AutoMiner:findNearestCandidate(origin: Vector3, pickaxeLevel: number, m
 			local dy = math.abs(center.Y - origin.Y)
 			if dist <= maxDist and dy <= self.config.MAX_Y_DIFF then
 				local score = dist + dy * 1.5
-				if score < bestScore then
+				if rareFirst then
+					local prio = self:getOrePriority(node:GetAttribute("OreId") :: string?)
+					if prio > bestPriority or (prio == bestPriority and score < bestScore) then
+						bestPriority = prio
+						bestScore = score
+						bestNode = node
+					end
+				elseif score < bestScore then
 					bestScore = score
 					bestNode = node
 				end
@@ -325,6 +351,18 @@ function AutoMiner:findNearestCandidate(origin: Vector3, pickaxeLevel: number, m
 	end
 
 	return bestNode
+end
+
+function AutoMiner:hasRarerTarget(origin: Vector3, pickaxeLevel: number, currentNode: Model): boolean
+	if self.config.PRIORITY_MODE ~= "RareFirst" then
+		return false
+	end
+	local curPrio = self:getOrePriority(currentNode:GetAttribute("OreId") :: string?)
+	local best = self:findNearestCandidate(origin, pickaxeLevel, self.config.SEARCH_RADIUS)
+	if best and best ~= currentNode then
+		return self:getOrePriority(best:GetAttribute("OreId") :: string?) > curPrio
+	end
+	return false
 end
 
 function AutoMiner:faceNode(hrp: BasePart, node: Model)
@@ -400,6 +438,10 @@ function AutoMiner:walkToNode(node: Model): boolean
 			return false
 		end
 		if not self:isNodeMineable(node, lv) then
+			return false
+		end
+		if self:hasRarerTarget(hrp.Position, lv, node) then
+			hum:MoveTo(hrp.Position)
 			return false
 		end
 
@@ -653,16 +695,38 @@ function AutoMiner:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateCha
 	make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleBtn)
 	local toggleStroke = ThaiUI.stroke(toggleBtn, Color.Gold, 1.2, 0.35)
 
-	local modeBtn = make("TextButton", {
+	local modeRow = make("Frame", {
 		LayoutOrder = 3,
 		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundTransparency = 1,
+	}, page)
+	make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, modeRow)
+
+	local modeBtn = make("TextButton", {
+		LayoutOrder = 1,
+		Size = UDim2.new(0.5, -3, 1, 0),
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
 		FontFace = ThaiUI.Font.BodyBold,
-		TextSize = 12,
+		TextSize = 11,
 		TextColor3 = Color.Ivory,
-	}, page)
+	}, modeRow)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, modeBtn)
+
+	local prioBtn = make("TextButton", {
+		LayoutOrder = 2,
+		Size = UDim2.new(0.5, -3, 1, 0),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		TextSize = 11,
+		TextColor3 = Color.Ivory,
+	}, modeRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, prioBtn)
 
 	-- Region filter row (RedCliff / Cave / All)
 	local regionRow = make("Frame", {
@@ -741,6 +805,12 @@ function AutoMiner:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateCha
 			self.onChangeCallback()
 		end
 	end))
+	table.insert(self.connections, prioBtn.Activated:Connect(function()
+		self.config.PRIORITY_MODE = if self.config.PRIORITY_MODE == "RareFirst" then "Nearest" else "RareFirst"
+		if self.onChangeCallback then
+			self.onChangeCallback()
+		end
+	end))
 	table.insert(self.connections, clearBlBtn.Activated:Connect(function()
 		table.clear(self.blacklist)
 		self:setStatus("รีเซ็ตรายการข้ามแล้ว")
@@ -761,10 +831,18 @@ function AutoMiner:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateCha
 
 		if self.config.WALK_TO_ORE then
 			modeBtn.BackgroundColor3 = Color.Indigo
-			modeBtn.Text = "โหมด: เดินหาแร่ออโต้ (Smart Path)"
+			modeBtn.Text = "โหมด: เดินหาแร่"
 		else
 			modeBtn.BackgroundColor3 = Color.WoodLight
-			modeBtn.Text = "โหมด: ช่วยขุดใกล้ตัว (เดินเอง)"
+			modeBtn.Text = "โหมด: ขุดใกล้ตัว"
+		end
+
+		if self.config.PRIORITY_MODE == "RareFirst" then
+			prioBtn.BackgroundColor3 = Color.GoldDim
+			prioBtn.Text = "ลำดับ: หายากก่อน"
+		else
+			prioBtn.BackgroundColor3 = Color.WoodLight
+			prioBtn.Text = "ลำดับ: ใกล้สุดก่อน"
 		end
 
 		for rid, b in pairs(regionBtns) do

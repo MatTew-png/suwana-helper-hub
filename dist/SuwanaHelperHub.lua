@@ -80,6 +80,7 @@ local HORSE_CFG = {
 local MINER_CFG = {
 	ENABLED = false,
 	WALK_TO_ORE = true,
+	PRIORITY_MODE = "RareFirst", -- "RareFirst" | "Nearest"
 	REGION_FILTER = "RedCliff", -- "RedCliff" | "Cave" | "All"
 	SEARCH_RADIUS = 180,
 	MAX_Y_DIFF = 26,
@@ -560,6 +561,21 @@ AutoMiner.statusText = "ปิดอยู่"
 AutoMiner.lastSwingAt = 0
 AutoMiner.lastJumpAt = 0
 local MINER_ANGLES = { 0, 45, 90, 135, 180, 225, 270, 315 }
+local MINER_RARITY_RANK = { common = 1, uncommon = 2, rare = 3, epic = 4 }
+local MINER_TIER_RANK = { legendary = 5, mythic = 6 }
+
+function AutoMiner.getOrePriority(oreId)
+	if type(oreId) ~= "string" then
+		return 0
+	end
+	local info = OreConfig.Ores[oreId]
+	if not info then
+		return 0
+	end
+	local rank = (info.tier and MINER_TIER_RANK[info.tier]) or (info.rarity and MINER_RARITY_RANK[info.rarity]) or 1
+	local value = tonumber(info.value) or 0
+	return rank * 100000 + value
+end
 
 function AutoMiner.setStatus(text)
 	if AutoMiner.statusText ~= text then
@@ -758,14 +774,23 @@ end
 
 function AutoMiner.findNearestCandidate(origin, pickLv, maxDist)
 	local bestNode = nil
+	local bestPriority = -1
 	local bestScore = math.huge
+	local rareFirst = (MINER_CFG.PRIORITY_MODE == "RareFirst")
 	for inst in pairs(AutoMiner.trackedNodes) do
 		if AutoMiner.isNodeMineable(inst, pickLv) then
 			local dist, center = AutoMiner.distToNode(inst, origin)
 			local dy = math.abs(center.Y - origin.Y)
 			if dist <= maxDist and dy <= MINER_CFG.MAX_Y_DIFF then
 				local score = dist + dy * 1.5
-				if score < bestScore then
+				if rareFirst then
+					local prio = AutoMiner.getOrePriority(inst:GetAttribute("OreId"))
+					if prio > bestPriority or (prio == bestPriority and score < bestScore) then
+						bestPriority = prio
+						bestScore = score
+						bestNode = inst
+					end
+				elseif score < bestScore then
 					bestScore = score
 					bestNode = inst
 				end
@@ -773,6 +798,18 @@ function AutoMiner.findNearestCandidate(origin, pickLv, maxDist)
 		end
 	end
 	return bestNode
+end
+
+function AutoMiner.hasRarerTarget(origin, pickLv, currentNode)
+	if MINER_CFG.PRIORITY_MODE ~= "RareFirst" then
+		return false
+	end
+	local curPrio = AutoMiner.getOrePriority(currentNode:GetAttribute("OreId"))
+	local best = AutoMiner.findNearestCandidate(origin, pickLv, MINER_CFG.SEARCH_RADIUS)
+	if best and best ~= currentNode then
+		return AutoMiner.getOrePriority(best:GetAttribute("OreId")) > curPrio
+	end
+	return false
 end
 
 function AutoMiner.faceNode(hrp, node)
@@ -838,6 +875,10 @@ function AutoMiner.walkToNode(node)
 		char, hum, hrp = AutoMiner.getCharParts()
 		local tool, lv = AutoMiner.getHeldPickaxe()
 		if not char or not hum or not hrp or not tool or not AutoMiner.isNodeMineable(node, lv) then
+			return false
+		end
+		if AutoMiner.hasRarerTarget(hrp.Position, lv, node) then
+			hum:MoveTo(hrp.Position)
 			return false
 		end
 		if AutoMiner.distToNode(node, hrp.Position) <= AutoMiner.getSwingReach() then
@@ -1689,16 +1730,38 @@ local toggleMinerBtn = make("TextButton", {
 make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleMinerBtn)
 local minerStroke = ThaiUI.stroke(toggleMinerBtn, Color.Gold, 1.2, 0.35)
 
-local minerModeBtn = make("TextButton", {
+local minerModeRow = make("Frame", {
 	LayoutOrder = 3,
 	Size = UDim2.new(1, 0, 0, 32),
+	BackgroundTransparency = 1,
+}, minerPage)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, minerModeRow)
+
+local minerModeBtn = make("TextButton", {
+	LayoutOrder = 1,
+	Size = UDim2.new(0.5, -3, 1, 0),
 	BorderSizePixel = 0,
 	AutoButtonColor = false,
 	FontFace = ThaiUI.Font.BodyBold,
-	TextSize = 12,
+	TextSize = 11,
 	TextColor3 = Color.Ivory,
-}, minerPage)
+}, minerModeRow)
 make("UICorner", { CornerRadius = UDim.new(0, 6) }, minerModeBtn)
+
+local minerPrioBtn = make("TextButton", {
+	LayoutOrder = 2,
+	Size = UDim2.new(0.5, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 11,
+	TextColor3 = Color.Ivory,
+}, minerModeRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, minerPrioBtn)
 
 local regionRow = make("Frame", {
 	LayoutOrder = 4,
@@ -1898,10 +1961,17 @@ refreshUI = function()
 	end
 	if MINER_CFG.WALK_TO_ORE then
 		minerModeBtn.BackgroundColor3 = Color.Indigo
-		minerModeBtn.Text = "โหมด: เดินหาแร่ออโต้ (Smart Path)"
+		minerModeBtn.Text = "โหมด: เดินหาแร่"
 	else
 		minerModeBtn.BackgroundColor3 = Color.WoodLight
-		minerModeBtn.Text = "โหมด: ช่วยขุดใกล้ตัว (เดินเอง)"
+		minerModeBtn.Text = "โหมด: ขุดใกล้ตัว"
+	end
+	if MINER_CFG.PRIORITY_MODE == "RareFirst" then
+		minerPrioBtn.BackgroundColor3 = Color.GoldDim
+		minerPrioBtn.Text = "ลำดับ: หายากก่อน"
+	else
+		minerPrioBtn.BackgroundColor3 = Color.WoodLight
+		minerPrioBtn.Text = "ลำดับ: ใกล้สุดก่อน"
 	end
 	for rid, b in pairs(regionBtns) do
 		local active = (MINER_CFG.REGION_FILTER == rid)
@@ -2051,6 +2121,10 @@ table.insert(connections, toggleMinerBtn.Activated:Connect(function()
 end))
 table.insert(connections, minerModeBtn.Activated:Connect(function()
 	MINER_CFG.WALK_TO_ORE = not MINER_CFG.WALK_TO_ORE
+	refreshUI()
+end))
+table.insert(connections, minerPrioBtn.Activated:Connect(function()
+	MINER_CFG.PRIORITY_MODE = (MINER_CFG.PRIORITY_MODE == "RareFirst") and "Nearest" or "RareFirst"
 	refreshUI()
 end))
 for rid, b in pairs(regionBtns) do

@@ -27,7 +27,8 @@ Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**
 5. **Modular `AutoMiner` (`src/modules/AutoMiner.luau`)**
    - Supports both **RedCliff (`ผาแดง`)** and **Main Cave (`ถ้ำหลัก`)** with region filter + automatic `PickaxeConfig` `minPickaxe` level check.
    - Solves walkable **Stand-Points** via 8-way radial floor/headroom raycasts, runs dual-pass `PathfindingService` (`AgentCanJump = false` first to stop random jumping), and uses a 3-strike Stuck Watchdog (raycast sidestep → repath → 30s blacklist).
-   - Offers 2 modes: `เดินหาแร่ออโต้ (Smart Path)` and `ช่วยขุดใกล้ตัว (เดินเอง)`.
+   - Supports rarity-first priority (`แก้วมณีนาคราช > เหล็กไหล > ไพลินจันท์ > ทับทิมสยาม > เพชร > มรกต > ชาดผาแดง > ทองคำ > เหล็ก > ทองแดง`) with mid-walk preemption if a rarer ore spawns, or toggleable `Nearest` mode.
+   - Offers 2 modes: `เดินหาแร่` (Smart Path) and `ขุดใกล้ตัว` (Assist Only).
 6. **Clean Lifecycle & Re-run Safety**
    - All `Highlight` and `BillboardGui` instances live inside `SuwanaHelperGui` via `Adornee` (zero workspace pollution).
    - Re-running cleans up legacy tiles/GUIs and cancels old connections/threads via `gui.Destroying`.
@@ -103,6 +104,7 @@ suwana-helper-hub/
 | `:findStandPoint(node, origin, char)` | 8-way radial floor + headroom raycast solver inside `SwingReach` |
 | `:computeSmartPath(fromPos, toPos)` | Dual-pass `PathfindingService` (`AgentCanJump = false` → fallback `true`) |
 | `:sidestepUnstuck(char, hum, hrp)` | Raycast-guided lateral/back sidestep to clear rock corners without jumping |
+| `:getOrePriority(oreId)` / `:hasRarerTarget(...)` | Rank ores by `tier > rarity > value` and preempt mid-walk if rarer ore spawns |
 | `:isNodeMineable(node, pickLv)` | Filter by region, `minPickaxe` level, and 30s unreachable blacklist |
 | `:walkToNode(node)` / `:mineNodeInReach(node)` | Anti-stuck navigation + legal `mineTime` `SwingRequest` loop |
 | `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
