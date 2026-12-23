@@ -2,7 +2,7 @@
 
 ![Status](https://img.shields.io/badge/Status-Active-brightgreen) ![Language](https://img.shields.io/badge/Luau-Roblox-blue)
 
-Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume**, **OreESP**, **HorseStamina**, **AutoMiner**, and **AutoCultivation** under a single native `ThaiUI` tabbed window.
+Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**`หน้าถัดไป`**) of the 6×3 `MainMenu` (`☰`), uniting **AutoConsume**, **OreESP**, **HorseStamina**, **AutoMiner**, **AutoCultivation**, and **AutoFishing** under a single native `ThaiUI` tabbed window with synchronous kill-old-instance lifecycle on re-run.
 
 ---
 
@@ -32,9 +32,12 @@ Modular Roblox client UI & utility hub that integrates cleanly into Slot #18 (**
 6. **Modular `AutoCultivation` (`src/modules/AutoCultivation.luau`)**
    - Supports all 4 `PhysicalCultivation` lines: **Strength** (`CultPunchTarget` M1), **Durability** (exact `"ram"` -> `"brace"` timing), **TrackRun** (`Config.TRACK` rounded-rect centerline for Stamina + Agility together), and **FreeRun** (Stamina anywhere).
    - Built-in **Auto-Rest Safety** walks to `CultRestSpot` when fatigue/injury reaches threshold (preventing 180s faint blackout) + optional **Auto-Promote** and 1-click Dojo navigation.
-7. **Clean Lifecycle & Re-run Safety**
-   - All `Highlight` and `BillboardGui` instances live inside `SuwanaHelperGui` via `Adornee` (zero workspace pollution).
-   - Re-running cleans up legacy tiles/GUIs and cancels old connections/threads via `gui.Destroying`.
+7. **Modular `AutoFishing` (`src/modules/AutoFishing.luau`)**
+   - Configurable Hotbar Rod Slot (`1–5`, default Slot `3` for `FishingRod_Naga`), Set Fishing Spot (`CFrame` + water facing), Set Sell Spot (`CFrame`), and configurable Cast Power (`20–100%`).
+   - Reads live fishing state via `FishingAnimator.Bridge` (`idle`/`charging`/`waiting`/`bite`/`reel`/`catching`) and runs a 60 FPS PD-controller over `PlayerGui.FishingGui` green catch zone vs fish marker.
+   - Monitors `ThaiBag.Remotes.Sync` for exact bag-full detection, walks to Sell Spot, sells all fish via `FishBuyer.Trade ("SellAll")`, and returns to Fishing Spot.
+8. **Synchronous Kill-Old-Instance & Clean Lifecycle**
+   - Registers `_G.__SUWANA_HELPER_HUB_STOP__` (and `getgenv` if available) so re-running synchronously kills the old instance (releases mouse, restores `WalkSpeed`, stops `MoveTo`, cancels threads, disconnects all events, clears highlights/billboards/GUI) before starting fresh.
 
 ---
 
@@ -51,7 +54,8 @@ suwana-helper-hub/
 │       ├── OreESP.luau           # CollectionService Ore ESP with 26-Highlight pool
 │       ├── HorseStamina.luau     # CollectionService RideableHorse 1,000 stamina module
 │       ├── AutoMiner.luau        # RedCliff & Cave anti-stuck pathfinding + rarity priority
-│       └── AutoCultivation.luau  # PhysicalCultivation 4-line trainer + Auto-Rest safety
+│       ├── AutoCultivation.luau  # PhysicalCultivation 4-line trainer + Auto-Rest safety
+│       └── AutoFishing.luau      # Rod slot, Fishing/Sell spots, PD reel minigame & auto-sell
 ├── dist/
 │   └── SuwanaHelperHub.lua       # Single-file standalone bundle (ready to run directly)
 ├── .gitignore
@@ -124,6 +128,17 @@ suwana-helper-hub/
 | `:tryAutoPromote()` | Automatically invoke `Request("promote", line)` when requirements are met |
 | `:mountTab(page, ThaiUI, helpers, onChange)` | Build tab UI inside `MenuHub` and return refresher callback |
 | `:start()` / `:destroy()` | Manage `CultEvent`, `Heartbeat`, and worker thread cleanup |
+
+### `AutoFishing` (`src/modules/AutoFishing.luau`)
+| Function | Description |
+|---|---|
+| `AutoFishing.new(overrides?)` | Initialize fishing loop (default `ROD_SLOT = 3`, `CAST_POWER = 75%`) |
+| `:setFishingSpotHere()` / `:setSellSpotHere()` | Save current `CFrame` (position + facing) for fishing & selling |
+| `:ensureRodEquipped()` | Equip `FishingRod*` via `ThaiBag` configured Hotbar slot |
+| `:findReelElements()` / `:playReelMinigame()` | Locate `FishingGui` green catch zone + fish marker and run 60 FPS PD lock |
+| `:isBagFull()` / `:sellAllFishNow()` | Detect bag full via `ThaiBag.Sync`, walk to Sell Spot, and invoke `FishBuyer.Trade("SellAll")` |
+| `:mountTab(page, ThaiUI, helpers, onChange, closePanel)` | Build tab UI inside `MenuHub` and return refresher callback |
+| `:start()` / `:destroy()` | Manage `BagSync`/`BuyerOpen` listeners, mouse release, and worker thread cleanup |
 
 ### `MenuHub` (`src/ui/MenuHub.luau`)
 | Function | Description |

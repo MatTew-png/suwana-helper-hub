@@ -1,8 +1,24 @@
 --!strict
 --[[
 	Suwana Helper Hub — Entrypoint (StarterPlayerScripts)
-	Wires modular AutoConsume + OreESP modules into the unified MenuHub ("หน้าถัดไป").
+	Kills any previous running instance cleanly before mounting the new hub & modules.
 ]]
+
+local CLEANUP_KEY = "__SUWANA_HELPER_HUB_STOP__"
+local function killPreviousInstance()
+	local okGenv, genv = pcall(function()
+		return ((getfenv() :: any).getgenv :: () -> any)()
+	end)
+	if okGenv and type(genv) == "table" and type(genv[CLEANUP_KEY]) == "function" then
+		pcall(genv[CLEANUP_KEY])
+		genv[CLEANUP_KEY] = nil
+	end
+	if type((_G :: any)[CLEANUP_KEY]) == "function" then
+		pcall((_G :: any)[CLEANUP_KEY])
+		(_G :: any)[CLEANUP_KEY] = nil
+	end
+end
+killPreviousInstance()
 
 local MenuHub = require(script.ui.MenuHub)
 local AutoConsume = require(script.modules.AutoConsume)
@@ -10,6 +26,7 @@ local OreESP = require(script.modules.OreESP)
 local HorseStamina = require(script.modules.HorseStamina)
 local AutoMiner = require(script.modules.AutoMiner)
 local AutoCultivation = require(script.modules.AutoCultivation)
+local AutoFishing = require(script.modules.AutoFishing)
 
 local hub = MenuHub.new({
 	menuKey = "nextpage",
@@ -72,6 +89,37 @@ hub:registerCleanup(function()
 	autoCult:destroy()
 end)
 
+-- 6) Mount AutoFishing (Tab 6)
+local autoFishing = AutoFishing.new()
+local fishPage = hub:addTab("fish", "🎣ปลา", function()
+	return autoFishing:isEnabled()
+end)
+hub:registerRefresher(autoFishing:mountTab(fishPage, hub.thaiUI, uiHelpers, refreshAll, function()
+	hub:setOpen(false)
+end))
+hub:registerCleanup(function()
+	autoFishing:destroy()
+end)
+
+-- Register global kill-old-instance hook for clean re-execution
+local function stopAll()
+	hub:destroy()
+	(_G :: any)[CLEANUP_KEY] = nil
+	local okGenv, genv = pcall(function()
+		return ((getfenv() :: any).getgenv :: () -> any)()
+	end)
+	if okGenv and type(genv) == "table" then
+		genv[CLEANUP_KEY] = nil
+	end
+end
+(_G :: any)[CLEANUP_KEY] = stopAll
+pcall(function()
+	local genv = ((getfenv() :: any).getgenv :: () -> any)()
+	if type(genv) == "table" then
+		genv[CLEANUP_KEY] = stopAll
+	end
+end)
+
 -- Start modules and display hub
 hub:mount("auto")
 autoConsume:start()
@@ -79,3 +127,4 @@ oreEsp:start()
 horseStamina:start()
 autoMiner:start()
 autoCult:start()
+autoFishing:start()

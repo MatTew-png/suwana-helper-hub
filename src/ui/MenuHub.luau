@@ -80,7 +80,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Name = "MainPanel",
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(360, 466),
+		Size = UDim2.fromOffset(386, 480),
 		BackgroundColor3 = Color.WoodDeep,
 		BorderSizePixel = 0,
 		Visible = false,
@@ -424,7 +424,7 @@ function MenuHub:addTab(id: string, title: string, isEnabledProvider: (() -> boo
 		AutoButtonColor = false,
 		FontFace = self.thaiUI.Font.BodyBold,
 		Text = title,
-		TextSize = 12,
+		TextSize = 11,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
 	}, self.tabBar)

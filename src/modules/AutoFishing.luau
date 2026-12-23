@@ -1,0 +1,952 @@
+--!strict
+--[[
+	AutoFishing Module (ตกปลา + ขายปลาออโต้)
+	- Configurable Hotbar rod slot (default Slot 3 for FishingRod_Naga)
+	- Set Fishing Spot (CFrame: position + facing direction) & Set Sell Spot (CFrame)
+	- Uses FishingAnimator.Bridge live state ("idle"/"charging"/"waiting"/"bite"/"reel"/"catching")
+	- 60 FPS PD-controller tracks PlayerGui.FishingGui green catch zone vs fish marker
+	- Monitors ThaiBag.Remotes.Sync for bag-full detection, walks to Sell Spot,
+	  sells all fish via FishBuyer.Trade ("SellAll"), and returns to Fishing Spot.
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local AutoFishing = {}
+AutoFishing.__index = AutoFishing
+
+export type Config = {
+	ENABLED: boolean,
+	ROD_SLOT: number,           -- ช่อง Hotbar ที่ใส่เบ็ด (เช่น ช่อง 3 สำหรับเบ็ดพญานาค)
+	CAST_POWER: number,         -- แรงเหวี่ยงเบ็ด 20-100 (%)
+	AUTO_SELL: boolean,         -- ขายปลาอัตโนมัติเมื่อกระเป๋าเต็ม
+	SELL_RESERVE_SLOTS: number, -- เว้นช่องว่างกี่ช่องก่อนไปขาย (0 = เต็มเป๊ะ)
+	WAIT_BITE_TIMEOUT: number,  -- รอปลากินนานสุดกี่วิแล้วค่อยเหวี่ยงใหม่
+	REEL_TIMEOUT: number,       -- กันค้างในมินิเกม
+}
+
+local DEFAULT_CONFIG: Config = {
+	ENABLED = false,
+	ROD_SLOT = 3,
+	CAST_POWER = 75,
+	AUTO_SELL = true,
+	SELL_RESERVE_SLOTS = 0,
+	WAIT_BITE_TIMEOUT = 22,
+	REEL_TIMEOUT = 46,
+}
+
+local function make(className: string, props: { [string]: any }, parent: Instance?): any
+	local obj = Instance.new(className)
+	for k, v in pairs(props) do
+		(obj :: any)[k] = v
+	end
+	if parent then
+		obj.Parent = parent
+	end
+	return obj
+end
+
+function AutoFishing.new(overrides: { [string]: any }?)
+	local cfg = table.clone(DEFAULT_CONFIG) :: any
+	if overrides then
+		for k, v in pairs(overrides) do
+			cfg[k] = v
+		end
+	end
+
+	local thaiBag = ReplicatedStorage:WaitForChild("ThaiBag")
+	local bagRemotes = thaiBag:WaitForChild("Remotes")
+	local bagAction = bagRemotes:WaitForChild("Action") :: RemoteEvent
+	local bagSync = bagRemotes:WaitForChild("Sync") :: RemoteEvent
+
+	local fishing = ReplicatedStorage:WaitForChild("Fishing")
+	local fishingAnimator = require(fishing:WaitForChild("Animation"):WaitForChild("FishingAnimator") :: ModuleScript) :: any
+	local fishDB = require(fishing:WaitForChild("FishDB") :: ModuleScript) :: any
+
+	local fishBuyer = ReplicatedStorage:WaitForChild("FishBuyer")
+	local buyerOpen = fishBuyer:WaitForChild("Open") :: RemoteEvent
+	local buyerTrade = fishBuyer:WaitForChild("Trade") :: RemoteFunction
+	local buyerConfig = require(fishBuyer:WaitForChild("BuyerConfig") :: ModuleScript) :: any
+
+	local okBranches, shopBranches = pcall(function()
+		return require(ReplicatedStorage:WaitForChild("ShopBranches", 5) :: ModuleScript)
+	end)
+
+	local self = setmetatable({
+		config = cfg :: Config,
+		bagAction = bagAction,
+		bagSync = bagSync,
+		bridge = fishingAnimator.Bridge,
+		fishDB = fishDB,
+		buyerOpen = buyerOpen,
+		buyerTrade = buyerTrade,
+		buyerConfig = buyerConfig,
+		shopBranches = if okBranches then shopBranches else nil,
+		fishingSpot = nil :: CFrame?,
+		sellSpot = nil :: CFrame?,
+		bagUsed = 0,
+		bagCap = tonumber(LocalPlayer:GetAttribute("BagSlots")) or 20,
+		fishInBag = 0,
+		lastBuyerData = nil :: any,
+		lastBuyerAt = 0,
+		mouseHeld = false,
+		statusText = "ปิดอยู่ (ตั้งจุดตกและจุดขายก่อน)",
+		running = false,
+		connections = {} :: { RBXScriptConnection },
+		loopThread = nil :: thread?,
+		onChangeCallback = nil :: (() -> ())?,
+		onRequestClosePanel = nil :: (() -> ())?,
+	}, AutoFishing)
+
+	return self
+end
+
+function AutoFishing:setStatus(text: string)
+	if self.statusText ~= text then
+		self.statusText = text
+		if self.onChangeCallback then
+			self.onChangeCallback()
+		end
+	end
+end
+
+function AutoFishing:getCharParts(): (Model?, Humanoid?, BasePart?)
+	local char = LocalPlayer.Character
+	if not char then
+		return nil, nil, nil
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local hrp = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not hum or not hrp or hum.Health <= 0 then
+		return nil, nil, nil
+	end
+	return char, hum, hrp
+end
+
+function AutoFishing:setMouseHeld(isDown: boolean)
+	if self.mouseHeld == isDown then
+		return
+	end
+	self.mouseHeld = isDown
+
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local x = math.floor(vp.X * 0.25)
+	local y = math.floor(vp.Y * 0.45)
+
+	local ok = pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(x, y, 0, isDown, game, 1)
+	end)
+	if not ok then
+		pcall(function()
+			local fn = if isDown then (getfenv() :: any).mouse1press else (getfenv() :: any).mouse1release
+			if type(fn) == "function" then
+				fn()
+			end
+		end)
+	end
+end
+
+function AutoFishing:clickOnce()
+	self:setMouseHeld(true)
+	task.wait(0.07)
+	self:setMouseHeld(false)
+end
+
+function AutoFishing:isHoldingRod(): boolean
+	local char = LocalPlayer.Character
+	if not char then
+		return false
+	end
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("Tool") and string.sub(child.Name, 1, 10) == "FishingRod" then
+			return true
+		end
+	end
+	return false
+end
+
+function AutoFishing:ensureRodEquipped(): boolean
+	if self:isHoldingRod() then
+		return true
+	end
+	self.bagAction:FireServer("hot", self.config.ROD_SLOT)
+	local t0 = os.clock()
+	while (os.clock() - t0) < 1.2 do
+		if self:isHoldingRod() then
+			return true
+		end
+		task.wait(0.1)
+	end
+	return self:isHoldingRod()
+end
+
+function AutoFishing:isBagFull(): boolean
+	if not self.config.AUTO_SELL then
+		return false
+	end
+	local cap = math.max(1, self.bagCap)
+	return self.bagUsed >= math.max(1, cap - self.config.SELL_RESERVE_SLOTS)
+end
+
+function AutoFishing:setFishingSpotHere(): boolean
+	local _, _, hrp = self:getCharParts()
+	if not hrp then
+		return false
+	end
+	self.fishingSpot = hrp.CFrame
+	self:setStatus("บันทึกจุดตกปลาแล้ว")
+	return true
+end
+
+function AutoFishing:setSellSpotHere(): boolean
+	local _, _, hrp = self:getCharParts()
+	if not hrp then
+		return false
+	end
+	self.sellSpot = hrp.CFrame
+	self:setStatus("บันทึกจุดขายปลาแล้ว")
+	return true
+end
+
+function AutoFishing:getSellDestination(): Vector3?
+	if self.sellSpot then
+		return self.sellSpot.Position
+	end
+	local _, _, hrp = self:getCharParts()
+	if not hrp then
+		return nil
+	end
+	local npc = workspace:FindFirstChild(self.buyerConfig.NpcName)
+	local npcRoot = npc and npc:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if self.shopBranches and self.shopBranches.NearestRoot then
+		local nearest = self.shopBranches.NearestRoot("FishBuyer", npcRoot, hrp.Position)
+		if nearest then
+			return nearest.Position
+		end
+	end
+	return npcRoot and npcRoot.Position or nil
+end
+
+function AutoFishing:walkToPoint(targetPos: Vector3, arriveRadius: number, statusLabel: string): boolean
+	local _, hum, hrp = self:getCharParts()
+	if not hum or not hrp then
+		return false
+	end
+	if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+		return true
+	end
+
+	self:setStatus(statusLabel)
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 2.8,
+		AgentHeight = 5.5,
+		AgentCanJump = true,
+		WaypointSpacing = 4,
+	})
+	local ok = pcall(function()
+		path:ComputeAsync(hrp.Position, targetPos)
+	end)
+
+	local waypoints: { PathWaypoint }? = if ok and path.Status == Enum.PathStatus.Success then path:GetWaypoints() else nil
+	if not waypoints or #waypoints < 2 then
+		-- Direct MoveTo fallback for short open distances
+		hum:MoveTo(targetPos)
+		local t0 = os.clock()
+		while self.running and (os.clock() - t0) < 8 do
+			_, hum, hrp = self:getCharParts()
+			if not hum or not hrp then
+				return false
+			end
+			if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+				hum:MoveTo(hrp.Position)
+				return true
+			end
+			task.wait(0.15)
+		end
+		return (hrp.Position - targetPos).Magnitude <= arriveRadius + 2
+	end
+
+	for i = 2, #waypoints do
+		if not self.running then
+			return false
+		end
+		_, hum, hrp = self:getCharParts()
+		if not hum or not hrp then
+			return false
+		end
+		if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+			hum:MoveTo(hrp.Position)
+			return true
+		end
+
+		local wp = waypoints[i]
+		if wp.Action == Enum.PathWaypointAction.Jump and hum.FloorMaterial ~= Enum.Material.Air then
+			hum.Jump = true
+		end
+		hum:MoveTo(wp.Position)
+
+		local wpStart = os.clock()
+		while self.running and (os.clock() - wpStart) < 4 do
+			_, hum, hrp = self:getCharParts()
+			if not hum or not hrp then
+				return false
+			end
+			local dx = wp.Position.X - hrp.Position.X
+			local dz = wp.Position.Z - hrp.Position.Z
+			if math.sqrt(dx * dx + dz * dz) <= 3.5 then
+				break
+			end
+			task.wait(0.1)
+		end
+	end
+
+	_, hum, hrp = self:getCharParts()
+	if hum and hrp then
+		hum:MoveTo(hrp.Position)
+		return (hrp.Position - targetPos).Magnitude <= arriveRadius + 3
+	end
+	return false
+end
+
+function AutoFishing:triggerNearestBuyerPrompt(origin: Vector3)
+	local bestPrompt: ProximityPrompt? = nil
+	local bestDist = self.buyerConfig.MaxDistance + 6
+	for _, inst in ipairs(workspace:GetDescendants()) do
+		if inst:IsA("ProximityPrompt") and inst.Enabled then
+			local parent = inst.Parent
+			local pos: Vector3? = nil
+			if parent and parent:IsA("BasePart") then
+				pos = parent.Position
+			elseif parent and parent:IsA("Attachment") then
+				pos = parent.WorldPosition
+			end
+			if pos then
+				local d = (pos - origin).Magnitude
+				if d < bestDist then
+					local act = string.lower(inst.ActionText or "")
+					local obj = string.lower(inst.ObjectText or "")
+					if string.find(act, "ปลา") or string.find(obj, "ปลา") or string.find(act, "fish") or string.find(act, "sell") then
+						bestDist = d
+						bestPrompt = inst
+					end
+				end
+			end
+		end
+	end
+
+	if bestPrompt then
+		local okFire = pcall(function()
+			local fn = (getfenv() :: any).fireproximityprompt
+			if type(fn) == "function" then
+				fn(bestPrompt)
+			else
+				error("no fireproximityprompt")
+			end
+		end)
+		if not okFire then
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+				task.wait(0.08)
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+			end)
+		end
+	end
+end
+
+function AutoFishing:sellAllFishNow(): boolean
+	self:setMouseHeld(false)
+	local dest = self:getSellDestination()
+	if not dest then
+		self:setStatus("ยังไม่ได้ตั้งจุดขายปลา (และไม่พบ NPC)")
+		task.wait(1)
+		return false
+	end
+
+	local arrived = self:walkToPoint(dest, 7, "กระเป๋าเต็ม → เดินไปจุดขายปลา")
+	if not arrived then
+		self:setStatus("เดินไปจุดขายปลาไม่ถึง ลอง Set จุดขายใหม่")
+		task.wait(1)
+		return false
+	end
+
+	local _, _, hrp = self:getCharParts()
+	if hrp and self.sellSpot then
+		local look = self.sellSpot.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude > 0.01 then
+			hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit)
+		end
+	end
+
+	self:setStatus("กำลังขายปลาทั้งหมด...")
+	local prevOpenAt = self.lastBuyerAt
+	if hrp then
+		self:triggerNearestBuyerPrompt(hrp.Position)
+	end
+
+	-- Wait briefly for FishBuyer.Open payload so SellAll has exact count & total
+	local t0 = os.clock()
+	while (os.clock() - t0) < 1.2 and self.lastBuyerAt == prevOpenAt do
+		task.wait(0.08)
+	end
+
+	local payload: any = nil
+	if self.lastBuyerData and type(self.lastBuyerData.fish) == "table" and #self.lastBuyerData.fish > 0 then
+		payload = {
+			count = #self.lastBuyerData.fish,
+			total = tonumber(self.lastBuyerData.total) or 0,
+		}
+	else
+		payload = {
+			count = math.max(1, self.fishInBag),
+			total = 0,
+		}
+	end
+
+	pcall(function()
+		self.buyerTrade:InvokeServer("SellAll", payload)
+	end)
+
+	-- Close FishBuyerGui cleanly if prompt opened it
+	task.wait(0.25)
+	pcall(function()
+		local buyerGui = PlayerGui:FindFirstChild("FishBuyerGui")
+		if buyerGui and buyerGui:IsA("ScreenGui") then
+			for _, c in ipairs(buyerGui:GetChildren()) do
+				if c:IsA("GuiObject") then
+					c.Visible = false
+				end
+			end
+		end
+	end)
+
+	-- Request fresh bag sync
+	self.bagAction:FireServer("ready")
+	task.wait(0.45)
+	self:setStatus("ขายปลาเรียบร้อย → กลับจุดตกปลา")
+	return true
+end
+
+-- Locate vertical green catch zone & fish indicator inside PlayerGui.FishingGui
+function AutoFishing:findReelElements(): (GuiObject?, GuiObject?)
+	local fg = PlayerGui:FindFirstChild("FishingGui")
+	if not fg then
+		return nil, nil
+	end
+
+	local bestTrack: GuiObject? = nil
+	local bestZone: GuiObject? = nil
+	local bestFish: GuiObject? = nil
+
+	for _, desc in ipairs(fg:GetDescendants()) do
+		if desc:IsA("GuiObject") and desc.Visible then
+			local sz = desc.AbsoluteSize
+			if sz.Y >= 110 and sz.X >= 14 and sz.X <= 80 then
+				-- Look inside this tall vertical track for green zone + fish marker
+				local zone: GuiObject? = nil
+				local fish: GuiObject? = nil
+				local siblings: { GuiObject } = {}
+
+				for _, child in ipairs(desc:GetChildren()) do
+					if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.Y >= 6 then
+						table.insert(siblings, child)
+					end
+				end
+
+				if #siblings >= 2 then
+					for _, child in ipairs(siblings) do
+						local c = child.BackgroundColor3
+						local isGreen = (c.G > c.R + 0.08) and (c.G > 0.35) and child.BackgroundTransparency < 0.85
+						if isGreen and child.AbsoluteSize.Y >= 24 and child.AbsoluteSize.Y < sz.Y * 0.85 then
+							zone = child
+						end
+					end
+
+					if zone then
+						-- Fish marker is the sibling with smaller height (ImageLabel or white marker Frame)
+						local smallestY = math.huge
+						for _, child in ipairs(siblings) do
+							if child ~= zone and child.AbsoluteSize.Y < sz.Y * 0.45 then
+								if child:IsA("ImageLabel") or child.AbsoluteSize.Y < smallestY then
+									smallestY = child.AbsoluteSize.Y
+									fish = child
+									if child:IsA("ImageLabel") then
+										break
+									end
+								end
+							end
+						end
+					end
+
+					if zone and fish then
+						bestTrack = desc
+						bestZone = zone
+						bestFish = fish
+						break
+					end
+				end
+			end
+		end
+	end
+
+	if bestTrack then
+		return bestZone, bestFish
+	end
+	return nil, nil
+end
+
+function AutoFishing:playReelMinigame()
+	self:setStatus("กำลังเล่นมินิเกมดึงปลา...")
+	local startAt = os.clock()
+	local prevFishY: number? = nil
+	local prevZoneY: number? = nil
+	local prevTime = startAt
+	local zoneBar: GuiObject? = nil
+	local fishMarker: GuiObject? = nil
+
+	while self.running and self.config.ENABLED and self.bridge.state == "reel" do
+		if (os.clock() - startAt) > self.config.REEL_TIMEOUT then
+			break
+		end
+
+		if not zoneBar or not zoneBar.Parent or not fishMarker or not fishMarker.Parent then
+			zoneBar, fishMarker = self:findReelElements()
+		end
+
+		local now = os.clock()
+		local dt = math.max(0.008, now - prevTime)
+		prevTime = now
+
+		if zoneBar and fishMarker and zoneBar.Visible and fishMarker.Visible then
+			local zoneY = zoneBar.AbsolutePosition.Y + zoneBar.AbsoluteSize.Y * 0.5
+			local fishY = fishMarker.AbsolutePosition.Y + fishMarker.AbsoluteSize.Y * 0.5
+
+			local fishVel = if prevFishY then (fishY - prevFishY) / dt else 0
+			local zoneVel = if prevZoneY then (zoneY - prevZoneY) / dt else 0
+			prevFishY = fishY
+			prevZoneY = zoneY
+
+			-- PD predictive lock: smaller Y = higher on screen (hold mouse = move UP)
+			local predFishY = fishY + math.clamp(fishVel, -600, 600) * 0.075
+			local predZoneY = zoneY + math.clamp(zoneVel, -600, 600) * 0.055
+			local deadband = math.max(2, zoneBar.AbsoluteSize.Y * 0.06)
+
+			if predFishY < predZoneY - deadband then
+				self:setMouseHeld(true)
+			elseif predFishY > predZoneY + deadband then
+				self:setMouseHeld(false)
+			end
+		else
+			-- Fallback pulse if UI layout differs
+			self:setMouseHeld(not self.bridge.inZone)
+		end
+
+		RunService.RenderStepped:Wait()
+	end
+
+	self:setMouseHeld(false)
+end
+
+function AutoFishing:stepLoop()
+	if not self.config.ENABLED then
+		self:setMouseHeld(false)
+		task.wait(0.35)
+		return
+	end
+
+	local _, hum, hrp = self:getCharParts()
+	if not hum or not hrp then
+		self:setMouseHeld(false)
+		self:setStatus("รอตัวละครเกิด...")
+		task.wait(0.5)
+		return
+	end
+
+	-- 1) Check bag full -> sell fish
+	if self:isBagFull() and self.bridge.state ~= "reel" then
+		self:sellAllFishNow()
+		return
+	end
+
+	-- 2) Walk to FishingSpot if configured
+	if self.fishingSpot then
+		local dist = (hrp.Position - self.fishingSpot.Position).Magnitude
+		if dist > 4.5 then
+			local okWalk = self:walkToPoint(self.fishingSpot.Position, 3.5, "เดินกลับจุดตกปลา...")
+			if not okWalk then
+				task.wait(0.5)
+				return
+			end
+		end
+		-- Face water direction saved in FishingSpot
+		local look = self.fishingSpot.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude > 0.01 then
+			hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit)
+		end
+	end
+
+	-- 3) Equip fishing rod from configured Hotbar slot (e.g. Slot 3 = FishingRod_Naga)
+	if not self:ensureRodEquipped() then
+		self:setStatus(string.format("ไม่พบเบ็ดในช่อง %d (เช็กช่อง Hotbar)", self.config.ROD_SLOT))
+		task.wait(0.8)
+		return
+	end
+
+	local state = self.bridge.state
+
+	-- 4) Handle reel minigame immediately if already in reel state
+	if state == "reel" then
+		self:playReelMinigame()
+		task.wait(0.6)
+		return
+	end
+
+	-- 5) Handle bite immediately
+	if state == "bite" then
+		self:setStatus("ปลากินเบ็ด! กดดึงทันที")
+		self:clickOnce()
+		task.wait(0.25)
+		return
+	end
+
+	-- 6) Charge & cast if idle
+	if not state or state == "idle" or state == "catching" then
+		if state == "catching" then
+			self:setStatus("จับปลาสำเร็จ!")
+			task.wait(0.7)
+			return
+		end
+
+		if self.onRequestClosePanel then
+			self.onRequestClosePanel()
+		end
+
+		local targetPower = math.clamp(self.config.CAST_POWER / 100, 0.2, 0.98)
+		self:setStatus(string.format("ง้างเบ็ด (%d%%)...", self.config.CAST_POWER))
+		self:setMouseHeld(true)
+
+		local castT0 = os.clock()
+		while self.running and self.config.ENABLED and (os.clock() - castT0) < 1.5 do
+			local p = tonumber(self.bridge.power) or 0
+			if self.bridge.state == "charging" and p >= targetPower then
+				break
+			end
+			if self.bridge.state == "waiting" or self.bridge.state == "bite" or self.bridge.state == "reel" then
+				break
+			end
+			task.wait(0.03)
+		end
+		self:setMouseHeld(false)
+		task.wait(0.45)
+
+		-- Wait for bite
+		self:setStatus("รอปลากินเบ็ด...")
+		local waitT0 = os.clock()
+		while self.running and self.config.ENABLED and (os.clock() - waitT0) < self.config.WAIT_BITE_TIMEOUT do
+			local s = self.bridge.state
+			if s == "bite" then
+				self:setStatus("ปลากินเบ็ด! กดดึง!")
+				self:clickOnce()
+				task.wait(0.2)
+				break
+			elseif s == "reel" then
+				break
+			elseif s == "idle" and (os.clock() - waitT0) > 1.8 then
+				-- Cast missed water or cancelled
+				break
+			end
+			task.wait(0.05)
+		end
+		return
+	end
+
+	-- Waiting / casting
+	self:setStatus("รอปลากินเบ็ด...")
+	task.wait(0.1)
+end
+
+function AutoFishing:setEnabled(nextState: boolean)
+	self.config.ENABLED = nextState
+	if not nextState then
+		self:setMouseHeld(false)
+		local _, hum, hrp = self:getCharParts()
+		if hum and hrp then
+			hum:MoveTo(hrp.Position)
+		end
+		self:setStatus("ปิดอยู่")
+	else
+		self.bagAction:FireServer("ready")
+		if self.onRequestClosePanel then
+			self.onRequestClosePanel()
+		end
+	end
+	if self.onChangeCallback then
+		self.onChangeCallback()
+	end
+end
+
+function AutoFishing:isEnabled(): boolean
+	return self.config.ENABLED
+end
+
+function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateChanged: () -> (), closePanelFn: (() -> ())?)
+	local Color = ThaiUI.Color
+	self.onChangeCallback = onStateChanged
+	self.onRequestClosePanel = closePanelFn
+
+	local statusCard = make("Frame", {
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 50),
+		BackgroundColor3 = Color.Wood,
+		BorderSizePixel = 0,
+	}, page)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, statusCard)
+	ThaiUI.stroke(statusCard, Color.WoodLine, 1, 0.25)
+
+	local bagLbl = make("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(10, 5),
+		Size = UDim2.new(1, -20, 0, 15),
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "กระเป๋า 0/20 · จุดตก: ยังไม่ตั้ง · จุดขาย: อัตโนมัติ",
+		TextSize = 11,
+		TextColor3 = Color.IvoryDim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, statusCard)
+
+	local statusLbl = make("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(10, 22),
+		Size = UDim2.new(1, -20, 0, 22),
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = self.statusText,
+		TextSize = 13,
+		TextColor3 = Color.GoldBright,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, statusCard)
+
+	local toggleBtn = make("TextButton", {
+		LayoutOrder = 2,
+		Size = UDim2.new(1, 0, 0, 36),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.Heading,
+		TextSize = 15,
+		TextColor3 = Color.Ivory,
+	}, page)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleBtn)
+	local toggleStroke = ThaiUI.stroke(toggleBtn, Color.Gold, 1.2, 0.35)
+
+	-- Row 3: Set Fishing Spot / Set Sell Spot
+	local spotRow = make("Frame", {
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundTransparency = 1,
+	}, page)
+	make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, spotRow)
+
+	local setFishSpotBtn = make("TextButton", {
+		LayoutOrder = 1,
+		Size = UDim2.new(0.5, -3, 1, 0),
+		BackgroundColor3 = Color.Indigo,
+		BorderSizePixel = 0,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "📍 Set จุดตกปลา",
+		TextSize = 11,
+		TextColor3 = Color.Ivory,
+	}, spotRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, setFishSpotBtn)
+
+	local setSellSpotBtn = make("TextButton", {
+		LayoutOrder = 2,
+		Size = UDim2.new(0.5, -3, 1, 0),
+		BackgroundColor3 = Color.GoldDim,
+		BorderSizePixel = 0,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "💰 Set จุดขายปลา",
+		TextSize = 11,
+		TextColor3 = Color.Ivory,
+	}, spotRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, setSellSpotBtn)
+
+	-- Row 4: Auto-Sell toggle + Sell Now button
+	local actionRow = make("Frame", {
+		LayoutOrder = 4,
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+	}, page)
+	make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, actionRow)
+
+	local autoSellBtn = make("TextButton", {
+		LayoutOrder = 1,
+		Size = UDim2.new(0.58, -3, 1, 0),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		TextSize = 11,
+		TextColor3 = Color.Ivory,
+	}, actionRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, autoSellBtn)
+
+	local sellNowBtn = make("TextButton", {
+		LayoutOrder = 2,
+		Size = UDim2.new(0.42, -3, 1, 0),
+		BackgroundColor3 = Color.WoodLight,
+		BorderSizePixel = 0,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "ขายปลาตอนนี้",
+		TextSize = 11,
+		TextColor3 = Color.GoldPale,
+	}, actionRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, sellNowBtn)
+
+	uiHelpers.makeStepperRow(page, 5, "ช่อง Hotbar เบ็ดตกปลา", "", 1, 5, 1,
+		function() return self.config.ROD_SLOT end,
+		function(v: number) self.config.ROD_SLOT = v end,
+		onStateChanged
+	)
+
+	uiHelpers.makeStepperRow(page, 6, "แรงเหวี่ยงเบ็ด", "%", 20, 100, 5,
+		function() return self.config.CAST_POWER end,
+		function(v: number) self.config.CAST_POWER = v end
+	)
+
+	make("TextLabel", {
+		LayoutOrder = 7,
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		TextWrapped = true,
+		FontFace = ThaiUI.Font.Body,
+		Text = "ยืนหันหน้าลงน้ำแล้วกด Set จุดตก · ยืนหน้าป้ายรับซื้อปลาแล้วกด Set จุดขาย",
+		TextSize = 10,
+		TextColor3 = Color.IvoryDim,
+	}, page)
+
+	table.insert(self.connections, toggleBtn.Activated:Connect(function()
+		self:setEnabled(not self.config.ENABLED)
+	end))
+	table.insert(self.connections, setFishSpotBtn.Activated:Connect(function()
+		self:setFishingSpotHere()
+	end))
+	table.insert(self.connections, setSellSpotBtn.Activated:Connect(function()
+		self:setSellSpotHere()
+	end))
+	table.insert(self.connections, autoSellBtn.Activated:Connect(function()
+		self.config.AUTO_SELL = not self.config.AUTO_SELL
+		onStateChanged()
+	end))
+	table.insert(self.connections, sellNowBtn.Activated:Connect(function()
+		task.spawn(function()
+			self:sellAllFishNow()
+		end)
+	end))
+
+	return function()
+		local fTag = if self.fishingSpot then "✓" else "✗"
+		local sTag = if self.sellSpot then "✓" else "Auto"
+		bagLbl.Text = string.format("กระเป๋า %d/%d · เบ็ดช่อง %d · จุดตก:%s จุดขาย:%s", self.bagUsed, self.bagCap, self.config.ROD_SLOT, fTag, sTag)
+		statusLbl.Text = self.statusText
+
+		if self.config.ENABLED then
+			toggleBtn.BackgroundColor3 = Color.Jade
+			toggleStroke.Color = Color.JadeBright
+			toggleBtn.Text = "● ออโต้ตกปลา: เปิดใช้งาน"
+		else
+			toggleBtn.BackgroundColor3 = Color.Oxblood
+			toggleStroke.Color = Color.OxbloodBright
+			toggleBtn.Text = "○ ออโต้ตกปลา: ปิดอยู่"
+		end
+
+		autoSellBtn.BackgroundColor3 = self.config.AUTO_SELL and Color.Indigo or Color.WoodLight
+		autoSellBtn.Text = if self.config.AUTO_SELL then "เต็มแล้วไปขาย: เปิด" else "เต็มแล้วไปขาย: ปิด"
+	end
+end
+
+function AutoFishing:start()
+	if self.running then
+		return
+	end
+	self.running = true
+
+	-- Track exact bag usage & fish count from ThaiBag.Remotes.Sync
+	table.insert(self.connections, self.bagSync.OnClientEvent:Connect(function(data: any)
+		if type(data) ~= "table" then
+			return
+		end
+		if type(data.cap) == "number" then
+			self.bagCap = math.max(1, math.floor(data.cap))
+		end
+		if type(data.bag) == "table" then
+			local used = 0
+			local fishCount = 0
+			for i = 1, self.bagCap do
+				local slotItem = data.bag[i]
+				if slotItem and slotItem ~= false then
+					used += 1
+					if type(slotItem) == "table" then
+						local id = slotItem.id or slotItem.key
+						if (type(id) == "string" and self.fishDB.Fish and self.fishDB.Fish[id]) or slotItem.w ~= nil then
+							fishCount += 1
+						end
+					end
+				end
+			end
+			self.bagUsed = used
+			self.fishInBag = fishCount
+			if self.onChangeCallback then
+				self.onChangeCallback()
+			end
+		end
+	end))
+
+	table.insert(self.connections, self.buyerOpen.OnClientEvent:Connect(function(data: any)
+		if type(data) == "table" then
+			self.lastBuyerData = data
+			self.lastBuyerAt = os.clock()
+		end
+	end))
+
+	-- Request initial bag snapshot
+	pcall(function()
+		self.bagAction:FireServer("ready")
+	end)
+
+	self.loopThread = task.spawn(function()
+		while self.running do
+			self:stepLoop()
+		end
+	end)
+end
+
+function AutoFishing:destroy()
+	self.running = false
+	self:setMouseHeld(false)
+	for _, conn in ipairs(self.connections) do
+		conn:Disconnect()
+	end
+	table.clear(self.connections)
+	if self.loopThread then
+		pcall(task.cancel, self.loopThread)
+		self.loopThread = nil
+	end
+end
+
+return AutoFishing
