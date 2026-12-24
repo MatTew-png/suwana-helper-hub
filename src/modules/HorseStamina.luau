@@ -19,7 +19,7 @@ export type Config = {
 }
 
 local DEFAULT_CONFIG: Config = {
-	ENABLED = true,
+	ENABLED = false,
 	TARGET_MULT = 10, -- 10 * 100 = 1,000 (HorseRideClient clamp cap)
 	MIN_MULT = 5,
 	MAX_MULT = 10,

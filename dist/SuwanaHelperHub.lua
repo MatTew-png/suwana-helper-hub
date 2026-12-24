@@ -56,7 +56,6 @@ local ItemDB = require(ThaiBagFolder:WaitForChild("ItemDB"))
 local BagConfig = require(ThaiBagFolder:WaitForChild("BagConfig"))
 
 local FishingFolder = ReplicatedStorage:WaitForChild("Fishing")
-local FishingAction = FishingFolder:WaitForChild("Remotes"):WaitForChild("Action")
 local FishingAnimator = require(FishingFolder:WaitForChild("Animation"):WaitForChild("FishingAnimator"))
 local FishDB = require(FishingFolder:WaitForChild("FishDB"))
 local RodDB = require(FishingFolder:WaitForChild("RodDB"))
@@ -130,7 +129,7 @@ local ESP_CFG = {
 }
 
 local HORSE_CFG = {
-	ENABLED = true,
+	ENABLED = false,
 	TARGET_MULT = 10, -- 10 * 100 = 1,000 แรงม้า (เพดานของ HorseRideClient)
 	MIN_MULT = 5,
 	MAX_MULT = 10,
@@ -1439,7 +1438,7 @@ function AutoCultivation.stepLoop()
 end
 
 -- =========================================================
--- [MODULE 6] AutoFishing v7.0 — จูนตรงจากสมการจริง FishingClient + พับจอได้ + ขายทันที
+-- [MODULE 6] AutoFishing v7.2 — Clean Client Protocol + สมการจริง FishingClient + ขายทันที
 -- =========================================================
 local AutoFishing = {}
 AutoFishing.bridge = FishingAnimator.Bridge
@@ -1987,7 +1986,7 @@ function AutoFishing.sellAllFishNow()
 		return false
 	end
 
-	local arrived = AutoFishing.walkToPoint(dest, 7, "กระเป๋าเต็ม → เดินไปจุดขายปลา")
+	local arrived = AutoFishing.walkToPoint(dest, 5, "กระเป๋าเต็ม → เดินไปจุดขายปลา")
 	if not arrived then
 		AutoFishing.setStatus("เดินไปจุดขายปลาไม่ถึง ลอง Set จุดขายใหม่")
 		task.wait(1)
@@ -1995,12 +1994,28 @@ function AutoFishing.sellAllFishNow()
 	end
 
 	local _, _, hrp = AutoMiner.getCharParts()
+	if hrp then
+		local npc = workspace:FindFirstChild(FishBuyerConfig.NpcName)
+		local npcRoot = npc and npc:FindFirstChild("HumanoidRootPart")
+		if ShopBranches and ShopBranches.NearestRoot then
+			local nearest = ShopBranches.NearestRoot("FishBuyer", npcRoot, hrp.Position)
+			if nearest then
+				npcRoot = nearest
+			end
+		end
+		if npcRoot and (hrp.Position - npcRoot.Position).Magnitude > (FishBuyerConfig.MaxDistance - 2) then
+			AutoFishing.walkToPoint(npcRoot.Position, 6, "ขยับเข้าใกล้ NPC รับซื้อปลา...")
+			_, _, hrp = AutoMiner.getCharParts()
+		end
+	end
+
 	if hrp and AutoFishing.sellSpot then
-		smoothFace(hrp, AutoFishing.sellSpot.LookVector, 0.18)
+		smoothFace(hrp, AutoFishing.sellSpot.LookVector, 0.22)
 	end
 
 	if FISH_CFG.FAST_SELL then
 		local fastPayload = { count = math.max(1, AutoFishing.fishInBag), total = math.max(0, AutoFishing.fishTotalValue) }
+		task.wait(randRange(0.25, 0.45))
 		AutoFishing.setStatus(string.format("ขายปลาทันที (%d ตัว)...", fastPayload.count))
 		local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
 			return FishBuyerTrade:InvokeServer("SellAll", fastPayload)
@@ -2012,8 +2027,7 @@ function AutoFishing.sellAllFishNow()
 			else
 				AutoFishing.setStatus("ขายปลาทันทีเรียบร้อย!")
 			end
-			BagAction:FireServer("ready")
-			task.wait(0.28)
+			task.wait(randRange(0.45, 0.70))
 			return true
 		end
 		local prevAt = AutoFishing.lastBuyerAt
@@ -2049,8 +2063,7 @@ function AutoFishing.sellAllFishNow()
 					AutoFishing.clickGuiButton(closeBtn, AutoFishing.uiClickOffsetY)
 				end
 			end
-			BagAction:FireServer("ready")
-			task.wait(0.30)
+			task.wait(randRange(0.45, 0.70))
 			return true
 		end
 	end
@@ -2183,8 +2196,7 @@ function AutoFishing.sellAllFishNow()
 		end
 	end
 
-	BagAction:FireServer("ready")
-	task.wait(randRange(0.45, 0.68))
+	task.wait(randRange(0.55, 0.80))
 	AutoFishing.setStatus("ขายปลาเรียบร้อย → เดินกลับจุดตกปลา")
 	return true
 end
@@ -2216,6 +2228,7 @@ function AutoFishing.playReelMinigame()
 	local prevTime = startAt
 	local lastToggleAt = 0
 	local lastRetryAt = 0
+	local nextCalmGap = randRange(0.065, 0.095)
 	local trackObj, zoneBar, fishMarker = nil, nil, nil
 	local lockedReported = false
 
@@ -2256,16 +2269,16 @@ function AutoFishing.playReelMinigame()
 			if prevZoneCenter ~= nil and prevFishPos ~= nil then
 				vZone = math.clamp((zoneCenter - prevZoneCenter) / dt, -2.5 * agility, 2.5 * agility)
 				local rawVF = math.clamp((fishPos - prevFishPos) / dt, -4.0, 4.0)
-				vFish = vFish + (rawVF - vFish) * (1 - math.exp(-dt * 30))
+				vFish = vFish + (rawVF - vFish) * (1 - math.exp(-dt * 26))
 			end
 			prevZoneCenter, prevFishPos = zoneCenter, fishPos
 
 			local halfZ = zoneH * 0.5
 			local minC = halfZ
 			local maxC = 1 - halfZ
-			local aimPos = math.clamp(fishPos + vFish * 0.06, minC, maxC)
+			local aimPos = math.clamp(fishPos + vFish * 0.055, minC, maxC)
 
-			local rv = vZone - vFish * 0.7
+			local rv = vZone - vFish * 0.65
 			local stopPos
 			if rv >= 0 then
 				stopPos = zoneCenter + (rv * rv) / (2 * (2.4 * agility + 0.65 * math.max(0, vZone)))
@@ -2276,14 +2289,14 @@ function AutoFishing.playReelMinigame()
 			local err = aimPos - stopPos
 			local dist = math.abs(fishPos - zoneCenter)
 			local inZone = (zoneBottom <= fishPos) and (fishPos <= zoneBottom + zoneH)
-			local chasing = (not inZone) or (dist > halfZ * 0.40) or (math.abs(vFish) > 0.20)
-			local deadband = chasing and 0.005 or 0.014
-			local minGap = chasing and 0.016 or 0.042
+			local chasing = (not inZone) or (dist > halfZ * 0.48) or (math.abs(vFish) > 0.24)
+			local deadband = chasing and 0.014 or 0.032
+			local minGap = chasing and randRange(0.045, 0.065) or nextCalmGap
 
 			local desiredHold = nil
-			if fishPos <= minC + 0.012 and zoneCenter <= minC + 0.018 and vZone <= 0.05 then
+			if fishPos <= minC + 0.015 and zoneCenter <= minC + 0.022 and vZone <= 0.06 then
 				desiredHold = false
-			elseif fishPos >= maxC - 0.012 then
+			elseif fishPos >= maxC - 0.015 then
 				desiredHold = true
 			elseif err > deadband then
 				desiredHold = true
@@ -2293,11 +2306,12 @@ function AutoFishing.playReelMinigame()
 
 			local actualPulling = (AutoFishing.bridge.pulling == true)
 			if desiredHold ~= nil and desiredHold ~= actualPulling then
-				if (now - lastToggleAt) >= minGap or (now - lastRetryAt) >= 0.06 then
+				if (now - lastToggleAt) >= minGap or (now - lastRetryAt) >= 0.14 then
 					local needMove = (now - lastToggleAt) < minGap
 					AutoFishing.sendMouseState(desiredHold, needMove)
 					lastToggleAt = now
 					lastRetryAt = now
+					nextCalmGap = randRange(0.065, 0.095)
 				end
 			end
 		end
@@ -2306,30 +2320,21 @@ function AutoFishing.playReelMinigame()
 	end
 
 	AutoFishing.sendMouseState(false, false)
-	pcall(function()
-		BagAction:FireServer("ready")
-	end)
 end
 
 function AutoFishing.hookBiteAndReel()
 	AutoFishing.setStatus("ปลากินเบ็ด! กดดึง...")
-	task.wait(randRange(0.05, 0.10))
+	task.wait(randRange(0.22, 0.42))
 	AutoFishing.clickOnce()
 
-	local hookSentRemote = false
 	local waitReelT0 = os.clock()
 	while running and FISH_CFG.ENABLED and (os.clock() - waitReelT0) < 1.2 do
 		local st = AutoFishing.bridge.state
 		if st == "reel" then
 			AutoFishing.playReelMinigame()
-			task.wait(randRange(0.35, 0.50))
+			task.wait(randRange(1.5, 2.2))
 			return
-		elseif st == "bite" and not hookSentRemote and (os.clock() - waitReelT0) > 0.22 then
-			hookSentRemote = true
-			pcall(function()
-				FishingAction:FireServer("Hook")
-			end)
-		elseif st == "idle" and (os.clock() - waitReelT0) > 0.50 then
+		elseif st == "idle" and (os.clock() - waitReelT0) > 0.55 then
 			return
 		end
 		RunService.Heartbeat:Wait()
@@ -2389,7 +2394,7 @@ function AutoFishing.stepLoop()
 	local state = AutoFishing.bridge.state
 	if state == "reel" then
 		AutoFishing.playReelMinigame()
-		task.wait(randRange(0.35, 0.50))
+		task.wait(randRange(1.5, 2.2))
 		return
 	end
 
@@ -2401,12 +2406,12 @@ function AutoFishing.stepLoop()
 	if not state or state == "idle" or state == "catching" then
 		if state == "catching" then
 			AutoFishing.setStatus("จับปลาสำเร็จ!")
-			task.wait(randRange(0.40, 0.58))
+			task.wait(randRange(1.4, 2.0))
 			return
 		end
 		if closePanelFn then
 			closePanelFn()
-			task.wait(0.12)
+			task.wait(0.16)
 		end
 
 		local jitteredPower = FISH_CFG.CAST_POWER + randRange(-3, 3)
@@ -2427,7 +2432,7 @@ function AutoFishing.stepLoop()
 			elseif st == "waiting" or st == "bite" or st == "reel" then
 				chargeStarted = true
 				break
-			elseif (os.clock() - castT0) > 0.45 and not chargeStarted then
+			elseif (os.clock() - castT0) > 0.55 and not chargeStarted then
 				break
 			end
 			task.wait(0.03)
@@ -2435,20 +2440,11 @@ function AutoFishing.stepLoop()
 		AutoFishing.sendMouseState(false, false)
 
 		if not chargeStarted then
-			local dir = AutoFishing.fishingAimDir
-			if not dir and hrp then
-				local lv = hrp.CFrame.LookVector
-				local flat = Vector3.new(lv.X, 0, lv.Z)
-				dir = (flat.Magnitude >= 0.05) and flat.Unit or Vector3.new(0, 0, -1)
-			end
-			if dir then
-				pcall(function()
-					FishingAction:FireServer("Cast", { dir = dir, power = targetPower })
-				end)
-			end
+			task.wait(randRange(0.75, 1.05))
+			return
 		end
 
-		task.wait(randRange(0.40, 0.55))
+		task.wait(randRange(0.55, 0.75))
 
 		AutoFishing.setStatus("รอปลากินเบ็ด...")
 		local waitT0 = os.clock()
@@ -2459,7 +2455,7 @@ function AutoFishing.stepLoop()
 				return
 			elseif s == "reel" then
 				AutoFishing.playReelMinigame()
-				task.wait(randRange(0.35, 0.50))
+				task.wait(randRange(1.5, 2.2))
 				return
 			elseif s == "idle" and (os.clock() - waitT0) > 1.8 then
 				break
@@ -2563,7 +2559,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v7.1 (หน้า 2)",
+	Text = "เมนูเสริม v7.2 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -4007,7 +4003,11 @@ table.insert(connections, toggleFishBtn.Activated:Connect(function()
 		end
 		AutoFishing.statusText = "ปิดอยู่"
 	else
-		BagAction:FireServer("ready")
+		if not AutoFishing.hasBagSynced then
+			pcall(function()
+				BagAction:FireServer("ready")
+			end)
+		end
 		setPanelOpen(false)
 	end
 	refreshUI()
