@@ -113,6 +113,8 @@ function AutoFishing.new(overrides: { [string]: any }?)
 	local bagRemotes = thaiBag:WaitForChild("Remotes")
 	local bagAction = bagRemotes:WaitForChild("Action") :: RemoteEvent
 	local bagSync = bagRemotes:WaitForChild("Sync") :: RemoteEvent
+	local itemDB = require(thaiBag:WaitForChild("ItemDB") :: ModuleScript) :: any
+	local bagConfig = require(thaiBag:WaitForChild("BagConfig") :: ModuleScript) :: any
 
 	local fishing = ReplicatedStorage:WaitForChild("Fishing")
 	local fishingRemotes = fishing:WaitForChild("Remotes")
@@ -134,6 +136,9 @@ function AutoFishing.new(overrides: { [string]: any }?)
 		config = cfg :: Config,
 		bagAction = bagAction,
 		bagSync = bagSync,
+		itemDB = itemDB,
+		bagConfig = bagConfig,
+		bagHb0 = math.max(itemDB.Capacity or 20, (bagConfig.StorageSlots or bagConfig.MaxSlots or 60)) - (itemDB.HotbarSize or 5),
 		fishingAction = fishingAction,
 		bridge = fishingAnimator.Bridge,
 		fishDB = fishDB,
@@ -146,8 +151,10 @@ function AutoFishing.new(overrides: { [string]: any }?)
 		fishingAimDir = nil :: Vector3?,
 		sellSpot = nil :: CFrame?,
 		bagUsed = 0,
-		bagCap = tonumber(LocalPlayer:GetAttribute("BagSlots")) or 20,
+		bagCap = tonumber(LocalPlayer:GetAttribute("BagSlots")) or (itemDB.Capacity or 20),
+		bagOverflow = 0,
 		fishInBag = 0,
+		fishTotalValue = 0,
 		hasBagSynced = false,
 		lastBuyerData = nil :: any,
 		lastBuyerAt = 0,
@@ -360,6 +367,9 @@ end
 function AutoFishing:isBagFull(): boolean
 	if not self.config.AUTO_SELL then
 		return false
+	end
+	if self.bagOverflow > 0 then
+		return true
 	end
 	local cap = math.max(1, self.bagCap)
 	return self.bagUsed >= math.max(1, cap - self.config.SELL_RESERVE_SLOTS)
@@ -678,7 +688,7 @@ function AutoFishing:sellAllFishNow(): boolean
 	if self.config.FAST_SELL then
 		local fastPayload = {
 			count = math.max(1, self.fishInBag),
-			total = 0,
+			total = math.max(0, self.fishTotalValue),
 		}
 		self:setStatus(string.format("ขายปลาทันที (%d ตัว)...", fastPayload.count))
 		local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
@@ -1011,6 +1021,9 @@ function AutoFishing:playReelMinigame()
 	end
 
 	self:sendMouseState(false, false)
+	pcall(function()
+		self.bagAction:FireServer("ready")
+	end)
 end
 
 function AutoFishing:hookBiteAndReel()
@@ -1422,26 +1435,38 @@ function AutoFishing:start()
 		if type(data) ~= "table" then
 			return
 		end
+		if type(data.hb0) == "number" and data.hb0 >= 1 then
+			self.bagHb0 = math.floor(data.hb0)
+		end
 		if type(data.cap) == "number" then
 			self.bagCap = math.max(1, math.floor(data.cap))
 		end
+		self.bagOverflow = tonumber(data.overflow) or 0
 		if type(data.bag) == "table" then
 			local used = 0
 			local fishCount = 0
-			for i = 1, self.bagCap do
+			local fishValue = 0
+			local limit = math.max(self.bagCap, self.bagHb0)
+			for i = 1, limit do
 				local slotItem = data.bag[i]
 				if slotItem and slotItem ~= false then
 					used += 1
 					if type(slotItem) == "table" then
 						local id = slotItem.id or slotItem.key
-						if (type(id) == "string" and self.fishDB.Fish and self.fishDB.Fish[id]) or slotItem.w ~= nil then
+						local def = if type(id) == "string" and self.itemDB.Items then self.itemDB.Items[id] else nil
+						local isFish = (slotItem.kg ~= nil)
+							or (def and def.fish == true)
+							or (type(id) == "string" and self.fishDB.Fish and self.fishDB.Fish[id] ~= nil)
+						if isFish then
 							fishCount += 1
+							fishValue += tonumber(slotItem.p) or 0
 						end
 					end
 				end
 			end
 			self.bagUsed = used
 			self.fishInBag = fishCount
+			self.fishTotalValue = fishValue
 			self.hasBagSynced = true
 			if self.onChangeCallback then
 				self.onChangeCallback()

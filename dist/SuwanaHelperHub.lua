@@ -48,9 +48,12 @@ local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 local ThaiUI = require(ReplicatedStorage:WaitForChild("ThaiUI"))
 local Color = ThaiUI.Color
 
-local BagRemotes = ReplicatedStorage:WaitForChild("ThaiBag"):WaitForChild("Remotes")
+local ThaiBagFolder = ReplicatedStorage:WaitForChild("ThaiBag")
+local BagRemotes = ThaiBagFolder:WaitForChild("Remotes")
 local BagAction = BagRemotes:WaitForChild("Action")
 local BagSync = BagRemotes:WaitForChild("Sync")
+local ItemDB = require(ThaiBagFolder:WaitForChild("ItemDB"))
+local BagConfig = require(ThaiBagFolder:WaitForChild("BagConfig"))
 
 local FishingFolder = ReplicatedStorage:WaitForChild("Fishing")
 local FishingAction = FishingFolder:WaitForChild("Remotes"):WaitForChild("Action")
@@ -1444,8 +1447,11 @@ AutoFishing.fishingSpot = nil
 AutoFishing.fishingAimDir = nil
 AutoFishing.sellSpot = nil
 AutoFishing.bagUsed = 0
-AutoFishing.bagCap = tonumber(LocalPlayer:GetAttribute("BagSlots")) or 20
+AutoFishing.bagCap = tonumber(LocalPlayer:GetAttribute("BagSlots")) or (ItemDB.Capacity or 20)
+AutoFishing.bagHb0 = math.max(ItemDB.Capacity or 20, (BagConfig.StorageSlots or BagConfig.MaxSlots or 60)) - (ItemDB.HotbarSize or 5)
+AutoFishing.bagOverflow = 0
 AutoFishing.fishInBag = 0
+AutoFishing.fishTotalValue = 0
 AutoFishing.hasBagSynced = false
 AutoFishing.lastBuyerData = nil
 AutoFishing.lastBuyerAt = 0
@@ -1681,6 +1687,9 @@ end
 function AutoFishing.isBagFull()
 	if not FISH_CFG.AUTO_SELL then
 		return false
+	end
+	if AutoFishing.bagOverflow > 0 then
+		return true
 	end
 	local cap = math.max(1, AutoFishing.bagCap)
 	return AutoFishing.bagUsed >= math.max(1, cap - FISH_CFG.SELL_RESERVE_SLOTS)
@@ -1991,7 +2000,7 @@ function AutoFishing.sellAllFishNow()
 	end
 
 	if FISH_CFG.FAST_SELL then
-		local fastPayload = { count = math.max(1, AutoFishing.fishInBag), total = 0 }
+		local fastPayload = { count = math.max(1, AutoFishing.fishInBag), total = math.max(0, AutoFishing.fishTotalValue) }
 		AutoFishing.setStatus(string.format("ขายปลาทันที (%d ตัว)...", fastPayload.count))
 		local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
 			return FishBuyerTrade:InvokeServer("SellAll", fastPayload)
@@ -2297,6 +2306,9 @@ function AutoFishing.playReelMinigame()
 	end
 
 	AutoFishing.sendMouseState(false, false)
+	pcall(function()
+		BagAction:FireServer("ready")
+	end)
 end
 
 function AutoFishing.hookBiteAndReel()
@@ -2551,7 +2563,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v7.0 (หน้า 2)",
+	Text = "เมนูเสริม v7.1 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -4024,25 +4036,36 @@ table.insert(connections, BagSync.OnClientEvent:Connect(function(data)
 	if type(data) ~= "table" then
 		return
 	end
+	if type(data.hb0) == "number" and data.hb0 >= 1 then
+		AutoFishing.bagHb0 = math.floor(data.hb0)
+	end
 	if type(data.cap) == "number" then
 		AutoFishing.bagCap = math.max(1, math.floor(data.cap))
 	end
+	AutoFishing.bagOverflow = tonumber(data.overflow) or 0
 	if type(data.bag) == "table" then
-		local used, fishCount = 0, 0
-		for i = 1, AutoFishing.bagCap do
+		local used, fishCount, fishValue = 0, 0, 0
+		local limit = math.max(AutoFishing.bagCap, AutoFishing.bagHb0)
+		for i = 1, limit do
 			local slotItem = data.bag[i]
 			if slotItem and slotItem ~= false then
 				used += 1
 				if type(slotItem) == "table" then
 					local id = slotItem.id or slotItem.key
-					if (type(id) == "string" and FishDB.Fish and FishDB.Fish[id]) or slotItem.w ~= nil then
+					local def = (type(id) == "string" and ItemDB.Items) and ItemDB.Items[id] or nil
+					local isFish = (slotItem.kg ~= nil)
+						or (def and def.fish == true)
+						or (type(id) == "string" and FishDB.Fish and FishDB.Fish[id] ~= nil)
+					if isFish then
 						fishCount += 1
+						fishValue += tonumber(slotItem.p) or 0
 					end
 				end
 			end
 		end
 		AutoFishing.bagUsed = used
 		AutoFishing.fishInBag = fishCount
+		AutoFishing.fishTotalValue = fishValue
 		AutoFishing.hasBagSynced = true
 		refreshUI()
 	end
