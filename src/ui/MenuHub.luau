@@ -1,7 +1,7 @@
 --!strict
 --[[
 	MenuHub UI Module
-	Mounts a single "หน้าถัดไป" tile into slot #18 of MainMenu (6x3 grid)
+	Mounts a single "หน้าถัดไป" tile into slot #21 of MainMenu (6x4 grid, LayoutOrder = 99)
 	and manages the tabbed ThaiUI modal window for pluggable helper modules.
 ]]
 
@@ -80,7 +80,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Name = "MainPanel",
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(386, 480),
+		Size = UDim2.fromOffset(420, 505),
 		BackgroundColor3 = Color.WoodDeep,
 		BorderSizePixel = 0,
 		Visible = false,
@@ -104,7 +104,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Position = UDim2.fromOffset(14, 0),
 		Size = UDim2.new(1, -54, 1, 0),
 		FontFace = ThaiUI.Font.Title,
-		Text = "เมนูเสริม v7.2 (หน้า 2)",
+		Text = "เมนูเสริม v7.6 (หน้า 2)",
 		TextSize = 18,
 		TextColor3 = Color.GoldBright,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -424,7 +424,7 @@ function MenuHub:addTab(id: string, title: string, isEnabledProvider: (() -> boo
 		AutoButtonColor = false,
 		FontFace = self.thaiUI.Font.BodyBold,
 		Text = title,
-		TextSize = 11,
+		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
 	}, self.tabBar)

@@ -1,9 +1,11 @@
 --!strict
 --[[
-	AutoFishing Module v7.2 (Clean Client Protocol + สมการจริง FishingClient)
+	AutoFishing Module v7.6 (Clean Client Protocol + สมการจริง FishingClient + AutoRestock)
 	- Direct readout of PlayerGui.FishingGui.Reel.Track.Zone & Fish via exact Scale coords
 	- Closed-form stopping-distance controller matched 1:1 to FishingClient.stepReel (~2.7 toggles/s, calm human-pro cadence)
-	- Zero direct Fishing.Remotes.Action("Cast"/"Hook") injections & zero BagAction("ready") spam
+	- Prompt-first FishBuyer quote before SellAll (exact server count/total w/ boost pct) + re-entrancy lock & bagSync wait
+	- AutoRestock from nearest Grocery NPC ("พ่อค้าร้านชำ"): straw_hat + blanket (once), rice, water, shaved_ice, ginger_tea
+	- Zero direct Fishing.Remotes.Action("Cast"/"Hook") injections & zero eager BagAction("ready") spam
 	- Respects CastCooldown (1.5-2.2s), natural bite reaction (0.22-0.42s), and FishBuyer MaxDistance (<= 6 studs)
 ]]
 
@@ -27,6 +29,7 @@ export type Config = {
 	CAST_POWER: number,         -- แรงเหวี่ยงเบ็ด 20-100 (%)
 	AUTO_SELL: boolean,         -- ขายปลาอัตโนมัติเมื่อกระเป๋าเต็ม
 	FAST_SELL: boolean,         -- ขายทันทีผ่าน Trade Remote เมื่อเดินถึงหน้าร้าน (ไม่ต้องรอกด UI)
+	AUTO_RESTOCK: boolean,      -- เติมเสบียงจากพ่อค้าร้านชำข้างๆ หลังขายปลาเสร็จ
 	SELL_RESERVE_SLOTS: number, -- เว้นช่องว่างกี่ช่องก่อนไปขาย (0 = เต็มเป๊ะ)
 	WAIT_BITE_TIMEOUT: number,  -- รอปลากินนานสุดกี่วิแล้วค่อยเหวี่ยงใหม่
 	REEL_TIMEOUT: number,       -- กันค้างในมินิเกม
@@ -38,9 +41,20 @@ local DEFAULT_CONFIG: Config = {
 	CAST_POWER = 75,
 	AUTO_SELL = true,
 	FAST_SELL = true,
+	AUTO_RESTOCK = true,
 	SELL_RESERVE_SLOTS = 0,
 	WAIT_BITE_TIMEOUT = 22,
 	REEL_TIMEOUT = 46,
+}
+
+-- Slot-efficient restock plan: 2 permanent wearables + only 4 bag slots (leaves maximum space for fish!)
+local RESTOCK_PLAN: { { id: string, label: string, price: number, minQty: number, targetQty: number, wearSlot: string? } } = {
+	{ id = "straw_hat", label = "หมวกสาน", price = 150, minQty = 1, targetQty = 1, wearSlot = "head" },
+	{ id = "blanket", label = "ผ้าห่ม", price = 250, minQty = 1, targetQty = 1, wearSlot = "body" },
+	{ id = "rice", label = "ข้าวสวย", price = 10, minQty = 5, targetQty = 20, wearSlot = nil },
+	{ id = "water", label = "น้ำดื่ม", price = 8, minQty = 5, targetQty = 20, wearSlot = nil },
+	{ id = "shaved_ice", label = "น้ำแข็งไส", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
+	{ id = "ginger_tea", label = "น้ำขิงร้อน", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
 }
 
 local function make(className: string, props: { [string]: any }, parent: Instance?): any
@@ -128,6 +142,18 @@ function AutoFishing.new(overrides: { [string]: any }?)
 		return require(ReplicatedStorage:WaitForChild("ShopBranches", 5) :: ModuleScript)
 	end)
 
+	local groceryFolder = ReplicatedStorage:FindFirstChild("GrocerySalesman")
+	local groceryBuy = groceryFolder and groceryFolder:FindFirstChild("Buy") :: RemoteFunction?
+	local groceryCfg: any = { NpcName = "พ่อค้าร้านชำ", MaxDistance = 18 }
+	pcall(function()
+		if groceryFolder then
+			local mod = groceryFolder:FindFirstChild("ShopConfig")
+			if mod and mod:IsA("ModuleScript") then
+				groceryCfg = require(mod)
+			end
+		end
+	end)
+
 	local self = setmetatable({
 		config = cfg :: Config,
 		bagAction = bagAction,
@@ -135,12 +161,16 @@ function AutoFishing.new(overrides: { [string]: any }?)
 		itemDB = itemDB,
 		bagConfig = bagConfig,
 		bagHb0 = math.max(itemDB.Capacity or 20, (bagConfig.StorageSlots or bagConfig.MaxSlots or 60)) - (itemDB.HotbarSize or 5),
+		bagItems = {} :: { [number]: any },
+		eqState = {} :: { [string]: any },
 		bridge = fishingAnimator.Bridge,
 		fishDB = fishDB,
 		rodDB = rodDB,
 		buyerOpen = buyerOpen,
 		buyerTrade = buyerTrade,
 		buyerConfig = buyerConfig,
+		groceryBuy = groceryBuy,
+		groceryConfig = groceryCfg,
 		shopBranches = if okBranches then shopBranches else nil,
 		fishingSpot = nil :: CFrame?,
 		fishingAimDir = nil :: Vector3?,
@@ -151,6 +181,9 @@ function AutoFishing.new(overrides: { [string]: any }?)
 		fishInBag = 0,
 		fishTotalValue = 0,
 		hasBagSynced = false,
+		lastBagSyncAt = 0,
+		lastRestockAt = 0,
+		selling = false,
 		lastBuyerData = nil :: any,
 		lastBuyerAt = 0,
 		mouseHeld = false,
@@ -655,7 +688,51 @@ function AutoFishing:findBuyerButton(buyerGui: ScreenGui, matcher: (TextButton) 
 	return nil
 end
 
+function AutoFishing:closeBuyerGui()
+	local bg = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
+	if not bg or not bg.Enabled then
+		return
+	end
+	local closeBtn = self:findBuyerButton(bg, function(b)
+		return b.Text == "✕" or b.Text == "×" or b.Text == "X"
+	end)
+	if closeBtn then
+		self:clickGuiButton(closeBtn, self.uiClickOffsetY)
+		local wt = os.clock()
+		while (os.clock() - wt) < 0.55 and bg.Enabled do
+			task.wait(0.05)
+		end
+	end
+	if bg.Enabled then
+		local dim = bg:FindFirstChild("Dim")
+		if dim and dim:IsA("GuiObject") then
+			self:clickGuiButton(dim, self.uiClickOffsetY)
+			task.wait(0.25)
+		end
+	end
+end
+
+function AutoFishing:waitForBagSyncAfterSell(prevSyncAt: number, prevFishCount: number)
+	local wt = os.clock()
+	while self.running and (os.clock() - wt) < 1.5 do
+		if self.lastBagSyncAt > prevSyncAt or (self.hasBagSynced and self.fishInBag < prevFishCount) then
+			return
+		end
+		task.wait(0.08)
+	end
+end
+
 function AutoFishing:sellAllFishNow(): boolean
+	if self.selling then
+		return false
+	end
+	self.selling = true
+
+	local function finish(ok: boolean): boolean
+		self.selling = false
+		return ok
+	end
+
 	self:setMouseHeld(false)
 	if self.onRequestClosePanel then
 		self.onRequestClosePanel()
@@ -664,94 +741,112 @@ function AutoFishing:sellAllFishNow(): boolean
 	if not dest then
 		self:setStatus("ยังไม่ได้ตั้งจุดขายปลา (และไม่พบ NPC)")
 		task.wait(1)
-		return false
+		return finish(false)
 	end
 
 	local arrived = self:walkToPoint(dest, 5, "กระเป๋าเต็ม → เดินไปจุดขายปลา")
 	if not arrived then
 		self:setStatus("เดินไปจุดขายปลาไม่ถึง ลอง Set จุดขายใหม่")
 		task.wait(1)
-		return false
+		return finish(false)
 	end
 
 	-- Verify actual distance to nearest FishBuyer NPC root is safely inside MaxDistance (14)
 	local _, _, hrp = self:getCharParts()
-	if hrp then
-		local npc = workspace:FindFirstChild(self.buyerConfig.NpcName)
-		local npcRoot = npc and npc:FindFirstChild("HumanoidRootPart") :: BasePart?
-		if self.shopBranches and self.shopBranches.NearestRoot then
-			local nearest = self.shopBranches.NearestRoot("FishBuyer", npcRoot, hrp.Position)
-			if nearest then
-				npcRoot = nearest
-			end
+	if not hrp then
+		self:setStatus("ตัวละครไม่พร้อมขายปลา")
+		return finish(false)
+	end
+
+	local npc = workspace:FindFirstChild(self.buyerConfig.NpcName)
+	local npcRoot = npc and npc:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if self.shopBranches and self.shopBranches.NearestRoot then
+		local nearest = self.shopBranches.NearestRoot("FishBuyer", npcRoot, hrp.Position)
+		if nearest then
+			npcRoot = nearest
 		end
-		if npcRoot and (hrp.Position - npcRoot.Position).Magnitude > (self.buyerConfig.MaxDistance - 2) then
-			self:walkToPoint(npcRoot.Position, 6, "ขยับเข้าใกล้ NPC รับซื้อปลา...")
-			_, _, hrp = self:getCharParts()
+	end
+	if npcRoot and (hrp.Position - npcRoot.Position).Magnitude > (self.buyerConfig.MaxDistance - 2) then
+		self:walkToPoint(npcRoot.Position, 6, "ขยับเข้าใกล้ NPC รับซื้อปลา...")
+		_, _, hrp = self:getCharParts()
+		if not hrp then
+			return finish(false)
 		end
 	end
 
-	if hrp and self.sellSpot then
+	if self.sellSpot then
 		smoothFace(hrp, self.sellSpot.LookVector, 0.22)
 	end
 
-	-- Fast Sell mode (default): invoke FishBuyer.Trade("SellAll") directly within verified NPC range
+	local prevSyncAt = self.lastBagSyncAt
+	local prevFishCount = self.fishInBag
+
+	-- Fast Sell mode (default): open FishBuyer prompt first to receive the exact server quote (handles pct/boosts cleanly),
+	-- then invoke Trade("SellAll") with exact { count, total } and close the UI immediately.
 	if self.config.FAST_SELL then
-		local fastPayload = {
-			count = math.max(1, self.fishInBag),
-			total = math.max(0, self.fishTotalValue),
-		}
-		task.wait(randRange(0.25, 0.45))
-		self:setStatus(string.format("ขายปลาทันที (%d ตัว)...", fastPayload.count))
-		local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
-			return self.buyerTrade:InvokeServer("SellAll", fastPayload)
-		end)
-		if okFast and fastOk == true then
-			local earnedNum = math.floor(tonumber(fastEarned) or 0)
-			if earnedNum > 0 then
-				self:setStatus(string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum))
-			else
-				self:setStatus("ขายปลาทันทีเรียบร้อย!")
-			end
-			task.wait(randRange(0.45, 0.70))
-			return true
-		end
 		local prevAt = self.lastBuyerAt
-		if hrp then
-			self:triggerNearestBuyerPrompt(hrp.Position, true)
+		self:setStatus("เปิดหน้าร้านรับซื้อปลา (ขอราคาจริง)...")
+		for attempt = 1, 2 do
+			if self.lastBuyerAt > prevAt then
+				break
+			end
+			self:triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
+			local wt = os.clock()
+			while (os.clock() - wt) < 1.25 and self.lastBuyerAt == prevAt do
+				task.wait(0.05)
+			end
 		end
-		local wt = os.clock()
-		while (os.clock() - wt) < 1.2 and self.lastBuyerAt == prevAt do
-			task.wait(0.05)
-		end
-		if self.lastBuyerData and type(self.lastBuyerData.fish) == "table" and #self.lastBuyerData.fish > 0 then
-			local exactPayload = {
+
+		local payload: { count: number, total: number }? = nil
+		if self.lastBuyerAt > prevAt and self.lastBuyerData and type(self.lastBuyerData.fish) == "table" then
+			if #self.lastBuyerData.fish == 0 then
+				self:setStatus("ไม่มีปลาให้ขายในกระเป๋า")
+				self:closeBuyerGui()
+				task.wait(0.4)
+				return finish(false)
+			end
+			payload = {
 				count = #self.lastBuyerData.fish,
 				total = tonumber(self.lastBuyerData.total) or 0,
 			}
-			local okExact, exOk, exMsg, _, exEarned = pcall(function()
-				return self.buyerTrade:InvokeServer("SellAll", exactPayload)
+		elseif self.fishInBag > 0 then
+			payload = {
+				count = self.fishInBag,
+				total = math.max(0, self.fishTotalValue),
+			}
+		end
+
+		if payload then
+			task.wait(randRange(0.20, 0.35))
+			self:setStatus(string.format("ขายปลาทันที (%d ตัว)...", payload.count))
+			local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
+				return self.buyerTrade:InvokeServer("SellAll", payload)
 			end)
-			if okExact and exOk == true then
-				local earnedNum = math.floor(tonumber(exEarned) or 0)
-				local doneMsg = if earnedNum > 0 then string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum) else "ขายปลาทันทีเรียบร้อย!"
-				self:setStatus(doneMsg)
-			elseif okExact and type(exMsg) == "string" and #exMsg > 0 then
-				self:setStatus("ขายปลา: " .. exMsg)
-			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
-				self:setStatus("ขายปลา: " .. fastMsg)
-			end
-			local bg = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
-			if bg and bg.Enabled then
-				local closeBtn = self:findBuyerButton(bg, function(b)
-					return b.Text == "✕" or b.Text == "×" or b.Text == "X"
-				end)
-				if closeBtn then
-					self:clickGuiButton(closeBtn, self.uiClickOffsetY)
+			self:closeBuyerGui()
+			if okFast and fastOk == true then
+				local earnedNum = math.floor(tonumber(fastEarned) or 0)
+				if earnedNum > 0 then
+					self:setStatus(string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum))
+				else
+					self:setStatus("ขายปลาทันทีเรียบร้อย!")
 				end
+				self:waitForBagSyncAfterSell(prevSyncAt, prevFishCount)
+				task.wait(randRange(0.35, 0.55))
+				return finish(true)
+			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
+				self:setStatus("ขายปลาไม่สำเร็จ: " .. fastMsg)
+				task.wait(0.75)
+				return finish(false)
+			else
+				self:setStatus("ขายปลาไม่สำเร็จ ลองโหมดกด UI จริง")
+				task.wait(0.75)
+				return finish(false)
 			end
-			task.wait(randRange(0.45, 0.70))
-			return true
+		else
+			self:closeBuyerGui()
+			self:setStatus("ไม่พบข้อมูลปลาจากร้านรับซื้อ")
+			task.wait(0.75)
+			return finish(false)
 		end
 	end
 
@@ -766,9 +861,7 @@ function AutoFishing:sellAllFishNow(): boolean
 		if buyerGui and buyerGui.Enabled and self.lastBuyerAt > prevOpenAt then
 			break
 		end
-		if hrp then
-			self:triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
-		end
+		self:triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
 		local t0 = os.clock()
 		while (os.clock() - t0) < 1.35 do
 			buyerGui = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
@@ -839,6 +932,7 @@ function AutoFishing:sellAllFishNow(): boolean
 		end
 	end
 
+	local soldOk = soldViaUI
 	if not soldViaUI then
 		local payload: any = nil
 		if self.lastBuyerData and type(self.lastBuyerData.fish) == "table" and #self.lastBuyerData.fish > 0 then
@@ -849,7 +943,7 @@ function AutoFishing:sellAllFishNow(): boolean
 		elseif self.fishInBag > 0 then
 			payload = {
 				count = self.fishInBag,
-				total = 0,
+				total = math.max(0, self.fishTotalValue),
 			}
 		end
 
@@ -859,6 +953,7 @@ function AutoFishing:sellAllFishNow(): boolean
 				return self.buyerTrade:InvokeServer("SellAll", payload)
 			end)
 			if okInvoke and resOk == true then
+				soldOk = true
 				if tonumber(earned) and tonumber(earned) > 0 then
 					self:setStatus(string.format("ขายสำเร็จ +%d เหรียญ", math.floor(tonumber(earned) or 0)))
 				end
@@ -868,31 +963,196 @@ function AutoFishing:sellAllFishNow(): boolean
 		end
 	end
 
-	task.wait(randRange(0.60, 0.85))
-	buyerGui = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
-	if buyerGui and buyerGui.Enabled then
-		local closeBtn = self:findBuyerButton(buyerGui, function(b)
-			return b.Text == "✕" or b.Text == "×" or b.Text == "X"
-		end)
-		if closeBtn then
-			self:clickGuiButton(closeBtn, self.uiClickOffsetY)
-			local wt = os.clock()
-			while (os.clock() - wt) < 0.55 and buyerGui.Enabled do
-				task.wait(0.05)
+	task.wait(randRange(0.45, 0.70))
+	self:closeBuyerGui()
+
+	if soldOk then
+		self:waitForBagSyncAfterSell(prevSyncAt, prevFishCount)
+		if self.config.AUTO_RESTOCK then
+			self:restockSuppliesIfNeeded()
+		end
+		task.wait(randRange(0.30, 0.50))
+		self:setStatus("ขายปลาเรียบร้อย → กลับจุดตกปลา")
+	end
+	return finish(soldOk)
+end
+
+function AutoFishing:countOwnedItem(itemId: string, wearSlot: string?): number
+	local total = 0
+	if wearSlot then
+		local eq = self.eqState[wearSlot]
+		if type(eq) == "string" and eq == itemId then
+			total += 1
+		elseif type(eq) == "table" and (eq.id or eq.key) == itemId then
+			total += 1
+		end
+	end
+	-- Scan BOTH storage slots (1..bagHb0) AND hotbar slots (bagHb0+1..bagHb0+5) so rice/water on hotbar are counted!
+	local scanMax = self.bagHb0 + (self.itemDB.HotbarSize or 5)
+	for i = 1, scanMax do
+		local item = self.bagItems[i]
+		if type(item) == "table" then
+			local id = item.id or item.key
+			if id == itemId then
+				total += tonumber(item.qty or item.count or item.n) or 1
 			end
 		end
-		if buyerGui.Enabled then
-			local dim = buyerGui:FindFirstChild("Dim")
-			if dim and dim:IsA("GuiObject") then
-				self:clickGuiButton(dim, self.uiClickOffsetY)
-				task.wait(0.25)
+	end
+	return total
+end
+
+function AutoFishing:findNearestGroceryPrompt(origin: Vector3): ProximityPrompt?
+	local bestPrompt: ProximityPrompt? = nil
+	local maxD = (tonumber(self.groceryConfig and self.groceryConfig.MaxDistance) or 18) + 6
+	local bestDist = maxD
+	for _, inst in ipairs(workspace:GetDescendants()) do
+		if inst:IsA("ProximityPrompt") and inst.Enabled then
+			local parent = inst.Parent
+			local pos: Vector3? = nil
+			if parent and parent:IsA("BasePart") then
+				pos = parent.Position
+			elseif parent and parent:IsA("Attachment") then
+				pos = parent.WorldPosition
+			end
+			if pos then
+				local d = (pos - origin).Magnitude
+				if d < bestDist then
+					local act = string.lower(inst.ActionText or "")
+					local obj = string.lower(inst.ObjectText or "")
+					if inst.Name == "GroceryPrompt" or string.find(act, "ร้านชำ", 1, true) or string.find(obj, "ร้านชำ", 1, true) or string.find(obj, "ของชำ", 1, true) then
+						bestDist = d
+						bestPrompt = inst
+					end
+				end
+			end
+		end
+	end
+	return bestPrompt
+end
+
+function AutoFishing:closeGroceryGui()
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled and (string.find(gui.Name, "Grocery", 1, true) or string.find(gui.Name, "Shop", 1, true)) then
+			if gui.Name ~= "FishBuyerGui" then
+				local closeBtn = self:findBuyerButton(gui, function(b)
+					return b.Text == "✕" or b.Text == "×" or b.Text == "X" or b.Text == "ปิด"
+				end)
+				if closeBtn then
+					self:clickGuiButton(closeBtn, 0)
+					task.wait(0.15)
+				end
+			end
+		end
+	end
+end
+
+function AutoFishing:restockSuppliesIfNeeded(): boolean
+	if not self.config.AUTO_RESTOCK or not self.hasBagSynced or not self.groceryBuy then
+		return false
+	end
+	local now = os.clock()
+	if (now - self.lastRestockAt) < 25 then
+		return false
+	end
+
+	local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+	local shoppingList: { { id: string, label: string, price: number, qty: number } } = {}
+	for _, plan in ipairs(RESTOCK_PLAN) do
+		local owned = self:countOwnedItem(plan.id, plan.wearSlot)
+		if owned < plan.minQty then
+			local wantQty = plan.targetQty - owned
+			if wantQty > 0 and money >= plan.price then
+				table.insert(shoppingList, {
+					id = plan.id,
+					label = plan.label,
+					price = plan.price,
+					qty = wantQty,
+				})
 			end
 		end
 	end
 
-	task.wait(randRange(0.55, 0.80))
-	self:setStatus("ขายปลาเรียบร้อย → เดินกลับจุดตกปลา")
-	return true
+	if #shoppingList == 0 then
+		return false
+	end
+
+	local _, _, hrp = self:getCharParts()
+	if not hrp then
+		return false
+	end
+
+	local fallbackShop = workspace:FindFirstChild("ThaiGroceryShop_1800")
+	local fallbackNpc = fallbackShop and fallbackShop:FindFirstChild(self.groceryConfig.NpcName or "พ่อค้าร้านชำ")
+	local fallbackRoot = fallbackNpc and fallbackNpc:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local groceryRoot: BasePart? = nil
+	if self.shopBranches and self.shopBranches.NearestRoot then
+		groceryRoot = self.shopBranches.NearestRoot("Grocery", fallbackRoot, hrp.Position)
+	else
+		groceryRoot = fallbackRoot
+	end
+	if not groceryRoot then
+		return false
+	end
+
+	local dist = (hrp.Position - groceryRoot.Position).Magnitude
+	-- Only auto-walk if Grocery branch is reasonably nearby (e.g. ท่าเรือปากน้ำ where shops sit together)
+	if dist > 220 then
+		return false
+	end
+
+	self.lastRestockAt = now
+	if dist > 10 then
+		local okWalk = self:walkToPoint(groceryRoot.Position, 8, "เดินไปร้านชำเติมเสบียง...")
+		if not okWalk then
+			return false
+		end
+	end
+
+	_, _, hrp = self:getCharParts()
+	if not hrp then
+		return false
+	end
+	local maxDist = tonumber(self.groceryConfig.MaxDistance) or 18
+	if (hrp.Position - groceryRoot.Position).Magnitude > (maxDist - 2) then
+		return false
+	end
+
+	-- Open grocery prompt cleanly before invoking Buy (protocol-faithful)
+	local prompt = self:findNearestGroceryPrompt(hrp.Position)
+	if prompt then
+		local key = if prompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown then prompt.KeyboardKeyCode else Enum.KeyCode.E
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, key, false, game)
+			task.wait(math.max(0.14, (prompt.HoldDuration or 0) + 0.18))
+			VirtualInputManager:SendKeyEvent(false, key, false, game)
+		end)
+		task.wait(randRange(0.25, 0.40))
+	end
+
+	local boughtAny = false
+	for _, entry in ipairs(shoppingList) do
+		local curMoney = tonumber(LocalPlayer:GetAttribute("Money")) or money
+		local affordable = math.floor(curMoney / entry.price)
+		local buyQty = math.min(entry.qty, affordable)
+		if buyQty >= 1 then
+			self:setStatus(string.format("ซื้อ%s ×%d...", entry.label, buyQty))
+			local okCall, okBuy = pcall(function()
+				return self.groceryBuy:InvokeServer(entry.id, buyQty)
+			end)
+			if okCall and okBuy == true then
+				boughtAny = true
+				money = math.max(0, curMoney - entry.price * buyQty)
+			end
+			task.wait(randRange(0.22, 0.35))
+		end
+	end
+
+	self:closeGroceryGui()
+	if boughtAny then
+		task.wait(0.35)
+		self:setStatus("เติมเสบียงเสร็จ → กลับจุดตกปลา")
+	end
+	return boughtAny
 end
 
 -- Exact FishingClient UI path: PlayerGui.FishingGui.Reel.Track.{Zone, Fish}
@@ -1056,6 +1316,10 @@ function AutoFishing:hookBiteAndReel()
 end
 
 function AutoFishing:stepLoop()
+	if self.selling then
+		task.wait(0.15)
+		return
+	end
 	if not self.config.ENABLED then
 		self:setMouseHeld(false)
 		task.wait(0.35)
@@ -1323,7 +1587,7 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 
 	local autoSellBtn = make("TextButton", {
 		LayoutOrder = 1,
-		Size = UDim2.new(0.38, -3, 1, 0),
+		Size = UDim2.new(0.26, -3, 1, 0),
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
 		FontFace = ThaiUI.Font.BodyBold,
@@ -1334,7 +1598,7 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 
 	local fastSellBtn = make("TextButton", {
 		LayoutOrder = 2,
-		Size = UDim2.new(0.34, -3, 1, 0),
+		Size = UDim2.new(0.25, -3, 1, 0),
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
 		FontFace = ThaiUI.Font.BodyBold,
@@ -1343,9 +1607,20 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 	}, actionRow)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, fastSellBtn)
 
-	local sellNowBtn = make("TextButton", {
+	local restockBtn = make("TextButton", {
 		LayoutOrder = 3,
-		Size = UDim2.new(0.28, -2, 1, 0),
+		Size = UDim2.new(0.26, -3, 1, 0),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+	}, actionRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, restockBtn)
+
+	local sellNowBtn = make("TextButton", {
+		LayoutOrder = 4,
+		Size = UDim2.new(0.23, -1, 1, 0),
 		BackgroundColor3 = Color.WoodLight,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
@@ -1394,6 +1669,11 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		self.config.FAST_SELL = not self.config.FAST_SELL
 		onStateChanged()
 	end))
+	table.insert(self.connections, restockBtn.Activated:Connect(function()
+		self.config.AUTO_RESTOCK = not self.config.AUTO_RESTOCK
+		self.lastRestockAt = 0
+		onStateChanged()
+	end))
 	table.insert(self.connections, sellNowBtn.Activated:Connect(function()
 		task.spawn(function()
 			self:sellAllFishNow()
@@ -1417,9 +1697,11 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		end
 
 		autoSellBtn.BackgroundColor3 = self.config.AUTO_SELL and Color.Indigo or Color.WoodLight
-		autoSellBtn.Text = if self.config.AUTO_SELL then "เต็ม→ขาย: เปิด" else "เต็ม→ขาย: ปิด"
+		autoSellBtn.Text = if self.config.AUTO_SELL then "เต็ม→ขาย: ✓" else "เต็ม→ขาย: ✗"
 		fastSellBtn.BackgroundColor3 = self.config.FAST_SELL and Color.Jade or Color.WoodLight
 		fastSellBtn.Text = if self.config.FAST_SELL then "ขายทันที ⚡" else "กด UI จริง"
+		restockBtn.BackgroundColor3 = self.config.AUTO_RESTOCK and Color.GoldDim or Color.WoodLight
+		restockBtn.Text = if self.config.AUTO_RESTOCK then "เติมเสบียง: ✓" else "เติมเสบียง: ✗"
 	end
 end
 
@@ -1436,11 +1718,15 @@ function AutoFishing:start()
 		if type(data.hb0) == "number" and data.hb0 >= 1 then
 			self.bagHb0 = math.floor(data.hb0)
 		end
+		if type(data.eq) == "table" then
+			self.eqState = data.eq
+		end
 		if type(data.cap) == "number" then
 			self.bagCap = math.max(1, math.floor(data.cap))
 		end
 		self.bagOverflow = tonumber(data.overflow) or 0
 		if type(data.bag) == "table" then
+			self.bagItems = data.bag
 			local used = 0
 			local fishCount = 0
 			local fishValue = 0
@@ -1466,6 +1752,7 @@ function AutoFishing:start()
 			self.fishInBag = fishCount
 			self.fishTotalValue = fishValue
 			self.hasBagSynced = true
+			self.lastBagSyncAt = os.clock()
 			if self.onChangeCallback then
 				self.onChangeCallback()
 			end
@@ -1483,8 +1770,12 @@ function AutoFishing:start()
 		self.mouseHeld = false
 	end))
 
-	pcall(function()
-		self.bagAction:FireServer("ready")
+	task.delay(1.5, function()
+		if self.running and not self.hasBagSynced then
+			pcall(function()
+				self.bagAction:FireServer("ready")
+			end)
+		end
 	end)
 
 	self.loopThread = task.spawn(function()

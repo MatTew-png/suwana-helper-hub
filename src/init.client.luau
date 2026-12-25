@@ -27,6 +27,7 @@ local HorseStamina = require(script.modules.HorseStamina)
 local AutoMiner = require(script.modules.AutoMiner)
 local AutoCultivation = require(script.modules.AutoCultivation)
 local AutoFishing = require(script.modules.AutoFishing)
+local SpecialRadar = require(script.modules.SpecialRadar)
 
 local hub = MenuHub.new({
 	menuKey = "nextpage",
@@ -101,6 +102,16 @@ hub:registerCleanup(function()
 	autoFishing:destroy()
 end)
 
+-- 7) Mount SpecialRadar (Tab 7)
+local specialRadar = SpecialRadar.new()
+local radarPage = hub:addTab("radar", "📡บอส", function()
+	return specialRadar:isEnabled()
+end)
+hub:registerRefresher(specialRadar:mountTab(radarPage, hub.thaiUI, uiHelpers, refreshAll))
+hub:registerCleanup(function()
+	specialRadar:destroy()
+end)
+
 -- Register global kill-old-instance hook for clean re-execution
 local function stopAll()
 	hub:destroy()
@@ -128,3 +139,4 @@ horseStamina:start()
 autoMiner:start()
 autoCult:start()
 autoFishing:start()
+specialRadar:start()

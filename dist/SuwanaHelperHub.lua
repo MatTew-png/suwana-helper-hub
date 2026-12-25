@@ -113,10 +113,38 @@ local AUTO_CFG = {
 	WATER_SLOT = 2,
 	EAT_COOLDOWN = 3.5,
 	DRINK_COOLDOWN = 3.0,
+	AUTO_WEATHER_FOOD = true,
+	AUTO_WEATHER_WEAR = true,
+	TEMP_HOT_THRESHOLD = 75,
+	TEMP_COLD_THRESHOLD = 25,
+	WEATHER_FOOD_COOLDOWN = 4.0,
+	WEAR_RETRY_INTERVAL = 8.0,
 	POLL_INTERVAL = 1.0,
 	MAX_FAILS = 2,
 	EMPTY_BACKOFF = 15,
 	NOTIFY = true,
+}
+
+local COOLER_ITEMS = { "shaved_ice", "coconut", "watermelon" }
+local WARMER_ITEMS = { "ginger_tea", "khao_lam", "sweet_potato" }
+local WEATHER_ITEM_LABELS = {
+	shaved_ice = "น้ำแข็งไส",
+	coconut = "น้ำมะพร้าว",
+	watermelon = "แตงโม",
+	ginger_tea = "น้ำขิงร้อน",
+	khao_lam = "ข้าวหลาม",
+	sweet_potato = "มันเผา",
+	straw_hat = "หมวกสาน",
+	blanket = "ผ้าห่ม",
+}
+local WEAR_TARGETS = {
+	{ slot = "head", id = "straw_hat", label = "หมวกสาน" },
+	{ slot = "body", id = "blanket", label = "ผ้าห่ม" },
+}
+local DAY_TYPE_LABELS = {
+	hot = "🔥 ร้อนมาก",
+	normal = "🍃 ปกติ",
+	cold = "🌬️ หนาวมาก",
 }
 
 local ESP_CFG = {
@@ -167,9 +195,19 @@ local FISH_CFG = {
 	CAST_POWER = 75,           -- แรงเหวี่ยงเบ็ด 20-100 (%)
 	AUTO_SELL = true,          -- ขายปลาออโต้เมื่อกระเป๋าเต็ม
 	FAST_SELL = true,          -- ขายทันทีผ่าน Trade Remote เมื่อเดินถึงหน้าร้าน (พับจอได้/ไม่รอ UI)
+	AUTO_RESTOCK = true,       -- เติมเสบียงจากพ่อค้าร้านชำข้างๆ หลังขายปลาเสร็จ (หมวก+ผ้า+ข้าว+น้ำ+น้ำแข็งไส+น้ำขิง)
 	SELL_RESERVE_SLOTS = 0,    -- 0 = เต็มเป๊ะค่อยไปขาย
 	WAIT_BITE_TIMEOUT = 22,
 	REEL_TIMEOUT = 46,
+}
+
+local RESTOCK_PLAN = {
+	{ id = "straw_hat", label = "หมวกสาน", price = 150, minQty = 1, targetQty = 1, wearSlot = "head" },
+	{ id = "blanket", label = "ผ้าห่ม", price = 250, minQty = 1, targetQty = 1, wearSlot = "body" },
+	{ id = "rice", label = "ข้าวสวย", price = 10, minQty = 5, targetQty = 20, wearSlot = nil },
+	{ id = "water", label = "น้ำดื่ม", price = 8, minQty = 5, targetQty = 20, wearSlot = nil },
+	{ id = "shaved_ice", label = "น้ำแข็งไส", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
+	{ id = "ginger_tea", label = "น้ำขิงร้อน", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
 }
 
 local function make(className, props, parent)
@@ -223,6 +261,14 @@ local gui = make("ScreenGui", {
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 })
 
+local RADAR_CFG = {
+	ENABLED = true,
+	MAP_PINS = true,
+	WORLD_MARKERS = true,
+	NOTIFY = true,
+	POLL_INTERVAL = 1.0,
+}
+
 -- =========================================================
 -- [MODULE 1] AutoConsume — ออโต้กินข้าว (ช่อง 1) & น้ำ (ช่อง 2)
 -- =========================================================
@@ -232,6 +278,12 @@ AutoConsume.statState = {
 	Thirst = { failedAttempts = 0, lastAttemptPct = nil, backoffUntil = 0 },
 }
 AutoConsume.busyUntil = 0
+AutoConsume.bagItems = {}
+AutoConsume.eqState = {}
+AutoConsume.bagHb0 = 55
+AutoConsume.hasBagSynced = false
+AutoConsume.lastWearTry = {}
+AutoConsume.weatherBackoff = { hot = 0, cold = 0 }
 
 function AutoConsume.isAlive()
 	local char = LocalPlayer.Character
@@ -250,6 +302,148 @@ end
 function AutoConsume.isFoodOnCooldown()
 	local readyAt = LocalPlayer:GetAttribute("FoodEatReadyAt")
 	return type(readyAt) == "number" and workspace:GetServerTimeNow() < readyAt
+end
+
+function AutoConsume.readBodyTemp()
+	local raw = tonumber(LocalPlayer:GetAttribute("BodyTemp"))
+	if not raw or raw ~= raw then
+		return 50
+	end
+	return math.clamp(raw, 0, 100)
+end
+
+function AutoConsume.readDayTypeLabel()
+	local sys = ReplicatedStorage:FindFirstChild("DayTypeSystem")
+	local t = sys and sys:GetAttribute("Type")
+	if type(t) == "string" and DAY_TYPE_LABELS[t] then
+		return DAY_TYPE_LABELS[t]
+	end
+	return "🍃 ปกติ"
+end
+
+function AutoConsume.isWearing(eqSlot, targetId)
+	local cur = AutoConsume.eqState[eqSlot]
+	if cur == nil or cur == false then
+		return false
+	end
+	if type(cur) == "string" then
+		return cur == targetId
+	elseif type(cur) == "table" then
+		return (cur.id or cur.key) == targetId
+	end
+	return false
+end
+
+function AutoConsume.findBagItemSlot(priorityIds)
+	if not AutoConsume.hasBagSynced then
+		return nil, nil
+	end
+	for _, wantId in ipairs(priorityIds) do
+		for i = 1, AutoConsume.bagHb0 do
+			local item = AutoConsume.bagItems[i]
+			if type(item) == "table" then
+				local id = item.id or item.key
+				if id == wantId then
+					return i, wantId
+				end
+			end
+		end
+	end
+	return nil, nil
+end
+
+function AutoConsume.countBagItems(ids)
+	if not AutoConsume.hasBagSynced then
+		return 0
+	end
+	local want = {}
+	for _, id in ipairs(ids) do
+		want[id] = true
+	end
+	local total = 0
+	for i = 1, AutoConsume.bagHb0 do
+		local item = AutoConsume.bagItems[i]
+		if type(item) == "table" then
+			local id = item.id or item.key
+			if type(id) == "string" and want[id] then
+				total += tonumber(item.qty or item.count or item.n) or 1
+			end
+		end
+	end
+	return total
+end
+
+function AutoConsume.ensureWeatherWear(forceNow)
+	if not AutoConsume.hasBagSynced or not AutoConsume.isAlive() then
+		return 0
+	end
+	local now = os.clock()
+	local equippedCount = 0
+	for _, target in ipairs(WEAR_TARGETS) do
+		local cur = AutoConsume.eqState[target.slot]
+		local slotOccupied = cur ~= nil and cur ~= false
+		if not AutoConsume.isWearing(target.slot, target.id) and (forceNow or not slotOccupied) then
+			local lastAt = AutoConsume.lastWearTry[target.id] or 0
+			if forceNow or (now - lastAt) >= AUTO_CFG.WEAR_RETRY_INTERVAL then
+				local slotIdx = AutoConsume.findBagItemSlot({ target.id })
+				if slotIdx then
+					AutoConsume.lastWearTry[target.id] = now
+					BagAction:FireServer("equip", slotIdx, target.id)
+					equippedCount += 1
+					sendNotify("ใส่ชุดกันอากาศ", "สวม" .. target.label .. " อัตโนมัติแล้ว")
+					task.wait(0.15)
+				elseif forceNow then
+					sendNotify("ไม่พบ" .. target.label, "ยังไม่มี" .. target.label .. " ในกระเป๋า (ซื้อที่ร้านชำ)")
+				end
+			end
+		end
+	end
+	return equippedCount
+end
+
+function AutoConsume.tryUseWeatherFood()
+	if not AUTO_CFG.AUTO_WEATHER_FOOD or not AutoConsume.hasBagSynced then
+		return false
+	end
+	if AutoConsume.isFoodOnCooldown() then
+		return false
+	end
+
+	local temp = AutoConsume.readBodyTemp()
+	local side, candidates, label = nil, nil, ""
+	if temp >= AUTO_CFG.TEMP_HOT_THRESHOLD then
+		side, candidates, label = "hot", COOLER_ITEMS, "แก้ร้อน"
+	elseif temp <= AUTO_CFG.TEMP_COLD_THRESHOLD then
+		side, candidates, label = "cold", WARMER_ITEMS, "แก้หนาว"
+	else
+		AutoConsume.weatherBackoff.hot = 0
+		AutoConsume.weatherBackoff.cold = 0
+		return false
+	end
+
+	local now = os.clock()
+	if now < AutoConsume.weatherBackoff[side] then
+		return false
+	end
+
+	local slotIdx, itemId = AutoConsume.findBagItemSlot(candidates)
+	if not slotIdx or not itemId then
+		AutoConsume.weatherBackoff[side] = now + AUTO_CFG.EMPTY_BACKOFF
+		sendNotify(
+			"ของ" .. label .. "หมด",
+			string.format("อุณหภูมิ %d — ไม่มีของ%sในกระเป๋า (พัก %d วิ)", math.floor(temp + 0.5), label, AUTO_CFG.EMPTY_BACKOFF)
+		)
+		return false
+	end
+
+	AutoConsume.busyUntil = now + AUTO_CFG.WEATHER_FOOD_COOLDOWN
+	BagAction:FireServer("use", slotIdx, itemId)
+	local itemName = WEATHER_ITEM_LABELS[itemId] or itemId
+	sendNotify(
+		"ออโต้" .. label,
+		string.format("อุณหภูมิ %d → กิน%s (ช่องกระเป๋า %d)", math.floor(temp + 0.5), itemName, slotIdx)
+	)
+	return true
 end
 
 function AutoConsume.useSlot(slot)
@@ -305,24 +499,46 @@ function AutoConsume.tryUseStat(attrName, labelTh, threshold, slot, cooldown)
 end
 
 function AutoConsume.evaluateAndConsume()
-	if not AUTO_CFG.ENABLED or not AutoConsume.isAlive() then
+	if not AutoConsume.isAlive() then
+		return
+	end
+
+	if AUTO_CFG.AUTO_WEATHER_WEAR then
+		AutoConsume.ensureWeatherWear(false)
+	end
+
+	if not AUTO_CFG.ENABLED then
 		return
 	end
 	if os.clock() < AutoConsume.busyUntil then
 		return
 	end
 
+	local temp = AutoConsume.readBodyTemp()
+	if AUTO_CFG.AUTO_WEATHER_FOOD and (temp >= 85 or temp <= 15) then
+		if AutoConsume.tryUseWeatherFood() then
+			return
+		end
+	end
+
 	local h = AutoConsume.readPercent("Hunger")
 	local t = AutoConsume.readPercent("Thirst")
+	local usedNormal = false
 
 	if h <= t then
-		if not AutoConsume.tryUseStat("Hunger", "ค่าอาหาร", AUTO_CFG.HUNGER_THRESHOLD, AUTO_CFG.FOOD_SLOT, AUTO_CFG.EAT_COOLDOWN) then
-			AutoConsume.tryUseStat("Thirst", "ค่าน้ำ", AUTO_CFG.THIRST_THRESHOLD, AUTO_CFG.WATER_SLOT, AUTO_CFG.DRINK_COOLDOWN)
+		usedNormal = AutoConsume.tryUseStat("Hunger", "ค่าอาหาร", AUTO_CFG.HUNGER_THRESHOLD, AUTO_CFG.FOOD_SLOT, AUTO_CFG.EAT_COOLDOWN)
+		if not usedNormal then
+			usedNormal = AutoConsume.tryUseStat("Thirst", "ค่าน้ำ", AUTO_CFG.THIRST_THRESHOLD, AUTO_CFG.WATER_SLOT, AUTO_CFG.DRINK_COOLDOWN)
 		end
 	else
-		if not AutoConsume.tryUseStat("Thirst", "ค่าน้ำ", AUTO_CFG.THIRST_THRESHOLD, AUTO_CFG.WATER_SLOT, AUTO_CFG.DRINK_COOLDOWN) then
-			AutoConsume.tryUseStat("Hunger", "ค่าอาหาร", AUTO_CFG.HUNGER_THRESHOLD, AUTO_CFG.FOOD_SLOT, AUTO_CFG.EAT_COOLDOWN)
+		usedNormal = AutoConsume.tryUseStat("Thirst", "ค่าน้ำ", AUTO_CFG.THIRST_THRESHOLD, AUTO_CFG.WATER_SLOT, AUTO_CFG.DRINK_COOLDOWN)
+		if not usedNormal then
+			usedNormal = AutoConsume.tryUseStat("Hunger", "ค่าอาหาร", AUTO_CFG.HUNGER_THRESHOLD, AUTO_CFG.FOOD_SLOT, AUTO_CFG.EAT_COOLDOWN)
 		end
+	end
+
+	if not usedNormal and AUTO_CFG.AUTO_WEATHER_FOOD then
+		AutoConsume.tryUseWeatherFood()
 	end
 end
 
@@ -639,6 +855,7 @@ AutoMiner.trackedNodes = {}
 AutoMiner.blacklist = {}
 AutoMiner.statusText = "ปิดอยู่"
 AutoMiner.lastSwingAt = 0
+AutoMiner.swingSeq = 0
 AutoMiner.lastJumpAt = 0
 local MINER_ANGLES = { 0, 45, 90, 135, 180, 225, 270, 315 }
 local MINER_RARITY_RANK = { common = 1, uncommon = 2, rare = 3, epic = 4 }
@@ -926,7 +1143,8 @@ function AutoMiner.mineNodeInReach(node)
 		local waitLeft = (AutoMiner.lastSwingAt + mineTime + 0.05) - now
 		if waitLeft <= 0 then
 			AutoMiner.lastSwingAt = now
-			SwingRequest:FireServer(node)
+			AutoMiner.swingSeq = (AutoMiner.swingSeq or 0) + 1
+			SwingRequest:FireServer(node, AutoMiner.swingSeq)
 			task.wait(0.08)
 		else
 			task.wait(math.min(waitLeft, 0.15))
@@ -1452,6 +1670,20 @@ AutoFishing.bagOverflow = 0
 AutoFishing.fishInBag = 0
 AutoFishing.fishTotalValue = 0
 AutoFishing.hasBagSynced = false
+AutoFishing.lastBagSyncAt = 0
+AutoFishing.lastRestockAt = 0
+AutoFishing.selling = false
+AutoFishing.groceryFolder = ReplicatedStorage:FindFirstChild("GrocerySalesman")
+AutoFishing.groceryBuy = AutoFishing.groceryFolder and AutoFishing.groceryFolder:FindFirstChild("Buy")
+AutoFishing.groceryConfig = { NpcName = "พ่อค้าร้านชำ", MaxDistance = 18 }
+pcall(function()
+	if AutoFishing.groceryFolder then
+		local mod = AutoFishing.groceryFolder:FindFirstChild("ShopConfig")
+		if mod and mod:IsA("ModuleScript") then
+			AutoFishing.groceryConfig = require(mod)
+		end
+	end
+end)
 AutoFishing.lastBuyerData = nil
 AutoFishing.lastBuyerAt = 0
 AutoFishing.mouseHeld = false
@@ -1974,7 +2206,51 @@ function AutoFishing.findBuyerButton(buyerGui, matcher)
 	return nil
 end
 
+function AutoFishing.closeBuyerGui()
+	local bg = PlayerGui:FindFirstChild("FishBuyerGui")
+	if not bg or not bg.Enabled then
+		return
+	end
+	local closeBtn = AutoFishing.findBuyerButton(bg, function(b)
+		return b.Text == "✕" or b.Text == "×" or b.Text == "X"
+	end)
+	if closeBtn then
+		AutoFishing.clickGuiButton(closeBtn, AutoFishing.uiClickOffsetY)
+		local wt = os.clock()
+		while (os.clock() - wt) < 0.55 and bg.Enabled do
+			task.wait(0.05)
+		end
+	end
+	if bg.Enabled then
+		local dim = bg:FindFirstChild("Dim")
+		if dim and dim:IsA("GuiObject") then
+			AutoFishing.clickGuiButton(dim, AutoFishing.uiClickOffsetY)
+			task.wait(0.25)
+		end
+	end
+end
+
+function AutoFishing.waitForBagSyncAfterSell(prevSyncAt, prevFishCount)
+	local wt = os.clock()
+	while running and (os.clock() - wt) < 1.5 do
+		if AutoFishing.lastBagSyncAt > prevSyncAt or (AutoFishing.hasBagSynced and AutoFishing.fishInBag < prevFishCount) then
+			return
+		end
+		task.wait(0.08)
+	end
+end
+
 function AutoFishing.sellAllFishNow()
+	if AutoFishing.selling then
+		return false
+	end
+	AutoFishing.selling = true
+
+	local function finish(ok)
+		AutoFishing.selling = false
+		return ok
+	end
+
 	AutoFishing.sendMouseState(false, false)
 	if closePanelFn then
 		closePanelFn()
@@ -1983,88 +2259,109 @@ function AutoFishing.sellAllFishNow()
 	if not dest then
 		AutoFishing.setStatus("ยังไม่ได้ตั้งจุดขายปลา (และไม่พบ NPC)")
 		task.wait(1)
-		return false
+		return finish(false)
 	end
 
 	local arrived = AutoFishing.walkToPoint(dest, 5, "กระเป๋าเต็ม → เดินไปจุดขายปลา")
 	if not arrived then
 		AutoFishing.setStatus("เดินไปจุดขายปลาไม่ถึง ลอง Set จุดขายใหม่")
 		task.wait(1)
-		return false
+		return finish(false)
 	end
 
 	local _, _, hrp = AutoMiner.getCharParts()
-	if hrp then
-		local npc = workspace:FindFirstChild(FishBuyerConfig.NpcName)
-		local npcRoot = npc and npc:FindFirstChild("HumanoidRootPart")
-		if ShopBranches and ShopBranches.NearestRoot then
-			local nearest = ShopBranches.NearestRoot("FishBuyer", npcRoot, hrp.Position)
-			if nearest then
-				npcRoot = nearest
-			end
+	if not hrp then
+		AutoFishing.setStatus("ตัวละครไม่พร้อมขายปลา")
+		return finish(false)
+	end
+
+	local npc = workspace:FindFirstChild(FishBuyerConfig.NpcName)
+	local npcRoot = npc and npc:FindFirstChild("HumanoidRootPart")
+	if ShopBranches and ShopBranches.NearestRoot then
+		local nearest = ShopBranches.NearestRoot("FishBuyer", npcRoot, hrp.Position)
+		if nearest then
+			npcRoot = nearest
 		end
-		if npcRoot and (hrp.Position - npcRoot.Position).Magnitude > (FishBuyerConfig.MaxDistance - 2) then
-			AutoFishing.walkToPoint(npcRoot.Position, 6, "ขยับเข้าใกล้ NPC รับซื้อปลา...")
-			_, _, hrp = AutoMiner.getCharParts()
+	end
+	if npcRoot and (hrp.Position - npcRoot.Position).Magnitude > (FishBuyerConfig.MaxDistance - 2) then
+		AutoFishing.walkToPoint(npcRoot.Position, 6, "ขยับเข้าใกล้ NPC รับซื้อปลา...")
+		_, _, hrp = AutoMiner.getCharParts()
+		if not hrp then
+			return finish(false)
 		end
 	end
 
-	if hrp and AutoFishing.sellSpot then
+	if AutoFishing.sellSpot then
 		smoothFace(hrp, AutoFishing.sellSpot.LookVector, 0.22)
 	end
 
+	local prevSyncAt = AutoFishing.lastBagSyncAt
+	local prevFishCount = AutoFishing.fishInBag
+
 	if FISH_CFG.FAST_SELL then
-		local fastPayload = { count = math.max(1, AutoFishing.fishInBag), total = math.max(0, AutoFishing.fishTotalValue) }
-		task.wait(randRange(0.25, 0.45))
-		AutoFishing.setStatus(string.format("ขายปลาทันที (%d ตัว)...", fastPayload.count))
-		local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
-			return FishBuyerTrade:InvokeServer("SellAll", fastPayload)
-		end)
-		if okFast and fastOk == true then
-			local earnedNum = math.floor(tonumber(fastEarned) or 0)
-			if earnedNum > 0 then
-				AutoFishing.setStatus(string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum))
-			else
-				AutoFishing.setStatus("ขายปลาทันทีเรียบร้อย!")
-			end
-			task.wait(randRange(0.45, 0.70))
-			return true
-		end
 		local prevAt = AutoFishing.lastBuyerAt
-		if hrp then
-			AutoFishing.triggerNearestBuyerPrompt(hrp.Position, true)
+		AutoFishing.setStatus("เปิดหน้าร้านรับซื้อปลา (ขอราคาจริง)...")
+		for attempt = 1, 2 do
+			if AutoFishing.lastBuyerAt > prevAt then
+				break
+			end
+			AutoFishing.triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
+			local wt = os.clock()
+			while (os.clock() - wt) < 1.25 and AutoFishing.lastBuyerAt == prevAt do
+				task.wait(0.05)
+			end
 		end
-		local wt = os.clock()
-		while (os.clock() - wt) < 1.2 and AutoFishing.lastBuyerAt == prevAt do
-			task.wait(0.05)
-		end
-		if AutoFishing.lastBuyerData and type(AutoFishing.lastBuyerData.fish) == "table" and #AutoFishing.lastBuyerData.fish > 0 then
-			local exactPayload = {
+
+		local payload = nil
+		if AutoFishing.lastBuyerAt > prevAt and AutoFishing.lastBuyerData and type(AutoFishing.lastBuyerData.fish) == "table" then
+			if #AutoFishing.lastBuyerData.fish == 0 then
+				AutoFishing.setStatus("ไม่มีปลาให้ขายในกระเป๋า")
+				AutoFishing.closeBuyerGui()
+				task.wait(0.4)
+				return finish(false)
+			end
+			payload = {
 				count = #AutoFishing.lastBuyerData.fish,
 				total = tonumber(AutoFishing.lastBuyerData.total) or 0,
 			}
-			local okExact, exOk, exMsg, _, exEarned = pcall(function()
-				return FishBuyerTrade:InvokeServer("SellAll", exactPayload)
+		elseif AutoFishing.fishInBag > 0 then
+			payload = {
+				count = AutoFishing.fishInBag,
+				total = math.max(0, AutoFishing.fishTotalValue),
+			}
+		end
+
+		if payload then
+			task.wait(randRange(0.20, 0.35))
+			AutoFishing.setStatus(string.format("ขายปลาทันที (%d ตัว)...", payload.count))
+			local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
+				return FishBuyerTrade:InvokeServer("SellAll", payload)
 			end)
-			if okExact and exOk == true then
-				local earnedNum = math.floor(tonumber(exEarned) or 0)
-				AutoFishing.setStatus(earnedNum > 0 and string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum) or "ขายปลาทันทีเรียบร้อย!")
-			elseif okExact and type(exMsg) == "string" and #exMsg > 0 then
-				AutoFishing.setStatus("ขายปลา: " .. exMsg)
-			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
-				AutoFishing.setStatus("ขายปลา: " .. fastMsg)
-			end
-			local bg = PlayerGui:FindFirstChild("FishBuyerGui")
-			if bg and bg.Enabled then
-				local closeBtn = AutoFishing.findBuyerButton(bg, function(b)
-					return b.Text == "✕" or b.Text == "×" or b.Text == "X"
-				end)
-				if closeBtn then
-					AutoFishing.clickGuiButton(closeBtn, AutoFishing.uiClickOffsetY)
+			AutoFishing.closeBuyerGui()
+			if okFast and fastOk == true then
+				local earnedNum = math.floor(tonumber(fastEarned) or 0)
+				if earnedNum > 0 then
+					AutoFishing.setStatus(string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum))
+				else
+					AutoFishing.setStatus("ขายปลาทันทีเรียบร้อย!")
 				end
+				AutoFishing.waitForBagSyncAfterSell(prevSyncAt, prevFishCount)
+				task.wait(randRange(0.35, 0.55))
+				return finish(true)
+			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
+				AutoFishing.setStatus("ขายปลาไม่สำเร็จ: " .. fastMsg)
+				task.wait(0.75)
+				return finish(false)
+			else
+				AutoFishing.setStatus("ขายปลาไม่สำเร็จ ลองโหมดกด UI จริง")
+				task.wait(0.75)
+				return finish(false)
 			end
-			task.wait(randRange(0.45, 0.70))
-			return true
+		else
+			AutoFishing.closeBuyerGui()
+			AutoFishing.setStatus("ไม่พบข้อมูลปลาจากร้านรับซื้อ")
+			task.wait(0.75)
+			return finish(false)
 		end
 	end
 
@@ -2078,9 +2375,7 @@ function AutoFishing.sellAllFishNow()
 		if buyerGui and buyerGui.Enabled and AutoFishing.lastBuyerAt > prevOpenAt then
 			break
 		end
-		if hrp then
-			AutoFishing.triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
-		end
+		AutoFishing.triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
 		local t0 = os.clock()
 		while (os.clock() - t0) < 1.35 do
 			buyerGui = PlayerGui:FindFirstChild("FishBuyerGui")
@@ -2151,12 +2446,13 @@ function AutoFishing.sellAllFishNow()
 		end
 	end
 
+	local soldOk = soldViaUI
 	if not soldViaUI then
 		local payload = nil
 		if AutoFishing.lastBuyerData and type(AutoFishing.lastBuyerData.fish) == "table" and #AutoFishing.lastBuyerData.fish > 0 then
 			payload = { count = #AutoFishing.lastBuyerData.fish, total = tonumber(AutoFishing.lastBuyerData.total) or 0 }
 		elseif AutoFishing.fishInBag > 0 then
-			payload = { count = AutoFishing.fishInBag, total = 0 }
+			payload = { count = AutoFishing.fishInBag, total = math.max(0, AutoFishing.fishTotalValue) }
 		end
 
 		if payload then
@@ -2165,6 +2461,7 @@ function AutoFishing.sellAllFishNow()
 				return FishBuyerTrade:InvokeServer("SellAll", payload)
 			end)
 			if okInvoke and resOk == true then
+				soldOk = true
 				if tonumber(earned) and tonumber(earned) > 0 then
 					AutoFishing.setStatus(string.format("ขายสำเร็จ +%d เหรียญ", math.floor(tonumber(earned) or 0)))
 				end
@@ -2174,31 +2471,172 @@ function AutoFishing.sellAllFishNow()
 		end
 	end
 
-	task.wait(randRange(0.60, 0.85))
-	buyerGui = PlayerGui:FindFirstChild("FishBuyerGui")
-	if buyerGui and buyerGui.Enabled then
-		local closeBtn = AutoFishing.findBuyerButton(buyerGui, function(b)
-			return b.Text == "✕" or b.Text == "×" or b.Text == "X"
-		end)
-		if closeBtn then
-			AutoFishing.clickGuiButton(closeBtn, AutoFishing.uiClickOffsetY)
-			local wt = os.clock()
-			while (os.clock() - wt) < 0.55 and buyerGui.Enabled do
-				task.wait(0.05)
-			end
+	task.wait(randRange(0.45, 0.70))
+	AutoFishing.closeBuyerGui()
+
+	if soldOk then
+		AutoFishing.waitForBagSyncAfterSell(prevSyncAt, prevFishCount)
+		if FISH_CFG.AUTO_RESTOCK then
+			AutoFishing.restockSuppliesIfNeeded()
 		end
-		if buyerGui.Enabled then
-			local dim = buyerGui:FindFirstChild("Dim")
-			if dim and dim:IsA("GuiObject") then
-				AutoFishing.clickGuiButton(dim, AutoFishing.uiClickOffsetY)
-				task.wait(0.25)
+		task.wait(randRange(0.30, 0.50))
+		AutoFishing.setStatus("ขายปลาเรียบร้อย → กลับจุดตกปลา")
+	end
+	return finish(soldOk)
+end
+
+function AutoFishing.countOwnedItem(itemId, wearSlot)
+	local total = 0
+	if wearSlot then
+		local eq = AutoConsume.eqState[wearSlot]
+		if type(eq) == "string" and eq == itemId then
+			total += 1
+		elseif type(eq) == "table" and (eq.id or eq.key) == itemId then
+			total += 1
+		end
+	end
+	local scanMax = AutoFishing.bagHb0 + (ItemDB.HotbarSize or 5)
+	for i = 1, scanMax do
+		local item = AutoConsume.bagItems[i]
+		if type(item) == "table" then
+			local id = item.id or item.key
+			if id == itemId then
+				total += tonumber(item.qty or item.count or item.n) or 1
 			end
 		end
 	end
+	return total
+end
 
-	task.wait(randRange(0.55, 0.80))
-	AutoFishing.setStatus("ขายปลาเรียบร้อย → เดินกลับจุดตกปลา")
-	return true
+function AutoFishing.findNearestGroceryPrompt(origin)
+	local bestPrompt = nil
+	local maxD = (tonumber(AutoFishing.groceryConfig and AutoFishing.groceryConfig.MaxDistance) or 18) + 6
+	local bestDist = maxD
+	for _, inst in ipairs(workspace:GetDescendants()) do
+		if inst:IsA("ProximityPrompt") and inst.Enabled then
+			local parent = inst.Parent
+			local pos = nil
+			if parent and parent:IsA("BasePart") then
+				pos = parent.Position
+			elseif parent and parent:IsA("Attachment") then
+				pos = parent.WorldPosition
+			end
+			if pos then
+				local d = (pos - origin).Magnitude
+				if d < bestDist then
+					local act = string.lower(inst.ActionText or "")
+					local obj = string.lower(inst.ObjectText or "")
+					if inst.Name == "GroceryPrompt" or string.find(act, "ร้านชำ", 1, true) or string.find(obj, "ร้านชำ", 1, true) or string.find(obj, "ของชำ", 1, true) then
+						bestDist = d
+						bestPrompt = inst
+					end
+				end
+			end
+		end
+	end
+	return bestPrompt
+end
+
+function AutoFishing.closeGroceryGui()
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled and (string.find(gui.Name, "Grocery", 1, true) or string.find(gui.Name, "Shop", 1, true)) then
+			if gui.Name ~= "FishBuyerGui" then
+				local closeBtn = AutoFishing.findBuyerButton(gui, function(b)
+					return b.Text == "✕" or b.Text == "×" or b.Text == "X" or b.Text == "ปิด"
+				end)
+				if closeBtn then
+					AutoFishing.clickGuiButton(closeBtn, 0)
+					task.wait(0.15)
+				end
+			end
+		end
+	end
+end
+
+function AutoFishing.restockSuppliesIfNeeded()
+	if not FISH_CFG.AUTO_RESTOCK or not AutoFishing.hasBagSynced or not AutoFishing.groceryBuy then
+		return false
+	end
+	local now = os.clock()
+	if (now - AutoFishing.lastRestockAt) < 25 then
+		return false
+	end
+	local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+	local shoppingList = {}
+	for _, plan in ipairs(RESTOCK_PLAN) do
+		local owned = AutoFishing.countOwnedItem(plan.id, plan.wearSlot)
+		if owned < plan.minQty then
+			local wantQty = plan.targetQty - owned
+			if wantQty > 0 and money >= plan.price then
+				table.insert(shoppingList, { id = plan.id, label = plan.label, price = plan.price, qty = wantQty })
+			end
+		end
+	end
+	if #shoppingList == 0 then
+		return false
+	end
+	local _, _, hrp = AutoMiner.getCharParts()
+	if not hrp then
+		return false
+	end
+	local fallbackShop = workspace:FindFirstChild("ThaiGroceryShop_1800")
+	local fallbackNpc = fallbackShop and fallbackShop:FindFirstChild(AutoFishing.groceryConfig.NpcName or "พ่อค้าร้านชำ")
+	local fallbackRoot = fallbackNpc and fallbackNpc:FindFirstChild("HumanoidRootPart")
+	local groceryRoot = (ShopBranches and ShopBranches.NearestRoot) and ShopBranches.NearestRoot("Grocery", fallbackRoot, hrp.Position) or fallbackRoot
+	if not groceryRoot then
+		return false
+	end
+	local dist = (hrp.Position - groceryRoot.Position).Magnitude
+	if dist > 220 then
+		return false
+	end
+	AutoFishing.lastRestockAt = now
+	if dist > 10 then
+		if not AutoFishing.walkToPoint(groceryRoot.Position, 8, "เดินไปร้านชำเติมเสบียง...") then
+			return false
+		end
+	end
+	_, _, hrp = AutoMiner.getCharParts()
+	if not hrp then
+		return false
+	end
+	local maxDist = tonumber(AutoFishing.groceryConfig.MaxDistance) or 18
+	if (hrp.Position - groceryRoot.Position).Magnitude > (maxDist - 2) then
+		return false
+	end
+	local prompt = AutoFishing.findNearestGroceryPrompt(hrp.Position)
+	if prompt then
+		local key = (prompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown) and prompt.KeyboardKeyCode or Enum.KeyCode.E
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, key, false, game)
+			task.wait(math.max(0.14, (prompt.HoldDuration or 0) + 0.18))
+			VirtualInputManager:SendKeyEvent(false, key, false, game)
+		end)
+		task.wait(randRange(0.25, 0.40))
+	end
+	local boughtAny = false
+	for _, entry in ipairs(shoppingList) do
+		local curMoney = tonumber(LocalPlayer:GetAttribute("Money")) or money
+		local affordable = math.floor(curMoney / entry.price)
+		local buyQty = math.min(entry.qty, affordable)
+		if buyQty >= 1 then
+			AutoFishing.setStatus(string.format("ซื้อ%s ×%d...", entry.label, buyQty))
+			local okCall, okBuy = pcall(function()
+				return AutoFishing.groceryBuy:InvokeServer(entry.id, buyQty)
+			end)
+			if okCall and okBuy == true then
+				boughtAny = true
+				money = math.max(0, curMoney - entry.price * buyQty)
+			end
+			task.wait(randRange(0.22, 0.35))
+		end
+	end
+	AutoFishing.closeGroceryGui()
+	if boughtAny then
+		task.wait(0.35)
+		AutoFishing.setStatus("เติมเสบียงเสร็จ → กลับจุดตกปลา")
+	end
+	return boughtAny
 end
 
 function AutoFishing.getExactReelNodes()
@@ -2342,6 +2780,10 @@ function AutoFishing.hookBiteAndReel()
 end
 
 function AutoFishing.stepLoop()
+	if AutoFishing.selling then
+		task.wait(0.15)
+		return
+	end
 	if not FISH_CFG.ENABLED then
 		AutoFishing.setMouseHeld(false)
 		task.wait(0.35)
@@ -2470,7 +2912,386 @@ function AutoFishing.stepLoop()
 end
 
 -- =========================================================
--- [MODULE 7] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 18)
+-- [MODULE 7] SpecialRadar — เรดาร์พระธุดงค์ & บอสบนแผนที่
+-- =========================================================
+local SpecialRadar = {}
+SpecialRadar.ENTITY_DEFS = {
+	{ key = "monk", name = "หลวงพ่อธุดงค์", short = "พระ", icon = "🙏", color = Color3.fromRGB(255, 215, 64), tag = nil, modelName = "WanderingMonkNPC", defaultPos = nil, defaultZone = "สุ่มตามเมือง", defaultTTL = 780 },
+	{ key = "garuda", name = "พญาครุฑ", short = "ครุฑ", icon = "🦅", color = Color3.fromRGB(255, 140, 50), tag = "GarudaWorldBoss", modelName = "GarudaWorldBoss", defaultPos = nil, defaultZone = "สุ่มทั่วแมพ", defaultTTL = 3600 },
+	{ key = "naga", name = "พญานาค", short = "นาค", icon = "🐉", color = Color3.fromRGB(56, 228, 174), tag = "NagaKingBoss", modelName = nil, defaultPos = nil, defaultZone = "จุดอัญเชิญ", defaultTTL = 900 },
+	{ key = "tiger", name = "เสือสมิง", short = "เสือ", icon = "🐯", color = Color3.fromRGB(255, 82, 82), tag = "TigerSpiritBoss", modelName = "เสือสมิงv2", defaultPos = nil, defaultZone = "แท่นบูชา", defaultTTL = 1800 },
+	{ key = "preta", name = "ผีเปรต", short = "เปรต", icon = "👻", color = Color3.fromRGB(192, 132, 252), tag = "PretaBoss", modelName = nil, defaultPos = nil, defaultZone = "กลางคืน 19-05 น.", defaultTTL = 1200 },
+	{ key = "jaradee", name = "จระเข้โบราณ", short = "จระเข้", icon = "🐊", color = Color3.fromRGB(74, 222, 128), tag = "JaradeeBoss", modelName = nil, defaultPos = Vector3.new(4340, 10, -965), defaultZone = "บ้านริมบึง", defaultTTL = 1800 },
+	{ key = "boneking", name = "จอมราชันกระดูก", short = "กระดูก", icon = "💀", color = Color3.fromRGB(226, 232, 240), tag = "BoneKing", modelName = "BoneKing", defaultPos = Vector3.new(4815, 16, 7613), defaultZone = "เมืองร้างปล่องฟ้า", defaultTTL = 1800 },
+}
+SpecialRadar.DEF_BY_KEY = {}
+for _, d in ipairs(SpecialRadar.ENTITY_DEFS) do
+	SpecialRadar.DEF_BY_KEY[d.key] = d
+end
+SpecialRadar.worldBounds = { X0 = -11608, Z0 = -9800, Size = 23216 }
+SpecialRadar.towns = {}
+pcall(function()
+	local mapTowns = require(ReplicatedStorage:WaitForChild("MapSystem"):WaitForChild("MapTowns"))
+	if type(mapTowns.WorldBounds) == "table" then
+		SpecialRadar.worldBounds = mapTowns.WorldBounds
+	end
+	if type(mapTowns.Towns) == "table" then
+		for _, t in ipairs(mapTowns.Towns) do
+			if type(t.name) == "string" and type(t.x) == "number" and type(t.z) == "number" then
+				table.insert(SpecialRadar.towns, { id = tostring(t.id), name = t.name, pos = Vector3.new(t.x, 20, t.z) })
+			end
+		end
+	end
+end)
+pcall(function()
+	local wmFolder = ReplicatedStorage:FindFirstChild("WanderingMonk")
+	local wmCfg = wmFolder and wmFolder:FindFirstChild("Config")
+	if wmCfg and wmCfg:IsA("ModuleScript") then
+		local cfgMod = require(wmCfg)
+		if type(cfgMod.Towns) == "table" then
+			for _, t in ipairs(cfgMod.Towns) do
+				if type(t.name) == "string" and type(t.nodes) == "table" and #t.nodes > 0 then
+					local sum = Vector3.zero
+					for _, p in ipairs(t.nodes) do
+						sum += p
+					end
+					table.insert(SpecialRadar.towns, { id = tostring(t.id), name = t.name, pos = sum / #t.nodes })
+				end
+			end
+		end
+	end
+end)
+SpecialRadar.active = {}
+SpecialRadar.announcedAt = {}
+SpecialRadar.pinContainer = nil
+SpecialRadar.pins = {}
+SpecialRadar.worldBillboards = {}
+SpecialRadar.rowLabels = {}
+
+function SpecialRadar.getModelPos(inst)
+	if not inst then
+		return nil
+	end
+	if inst:IsA("BasePart") then
+		return inst.Position
+	elseif inst:IsA("Model") then
+		local root = inst:FindFirstChild("HumanoidRootPart") or inst.PrimaryPart
+		if root and root:IsA("BasePart") then
+			return root.Position
+		end
+		local ok, cf = pcall(function()
+			return inst:GetPivot()
+		end)
+		if ok and typeof(cf) == "CFrame" then
+			return cf.Position
+		end
+	end
+	return nil
+end
+
+function SpecialRadar.matchTown(text)
+	if type(text) ~= "string" or #text == 0 then
+		return nil, nil
+	end
+	for _, t in ipairs(SpecialRadar.towns) do
+		if string.find(text, t.name, 1, true) then
+			return t.name, t.pos
+		end
+	end
+	return nil, nil
+end
+
+function SpecialRadar.nearestTownName(pos)
+	local bestName, bestDist = "", math.huge
+	for _, t in ipairs(SpecialRadar.towns) do
+		local d = (Vector3.new(t.pos.X, 0, t.pos.Z) - Vector3.new(pos.X, 0, pos.Z)).Magnitude
+		if d < bestDist then
+			bestDist = d
+			bestName = t.name
+		end
+	end
+	return bestName
+end
+
+function SpecialRadar.formatDistance(pos)
+	if not pos then
+		return "รอพิกัด"
+	end
+	local _, _, hrp = AutoMiner.getCharParts()
+	if not hrp then
+		return "พบแล้ว"
+	end
+	return math.floor((hrp.Position - pos).Magnitude / 3.57 + 0.5) .. " ม."
+end
+
+function SpecialRadar.reportSpawn(key, pos, zoneText, expiresAt, fromRemote)
+	local def = SpecialRadar.DEF_BY_KEY[key]
+	if not def then
+		return
+	end
+	local now = os.clock()
+	local prev = SpecialRadar.active[key]
+	local finalPos = pos or (prev and prev.pos) or def.defaultPos
+	local finalZone = zoneText or (finalPos and SpecialRadar.nearestTownName(finalPos) or (prev and prev.zone or def.defaultZone or ""))
+	if finalZone == "" then
+		finalZone = def.defaultZone or ""
+	end
+	SpecialRadar.active[key] = {
+		pos = finalPos,
+		zone = finalZone,
+		expiresAt = expiresAt or (prev and prev.expiresAt or (now + def.defaultTTL)),
+		model = prev and prev.model or nil,
+		fromRemote = fromRemote or (prev ~= nil and prev.fromRemote),
+		seenAt = now,
+	}
+	local lastAnn = SpecialRadar.announcedAt[key] or 0
+	if not prev or (now - lastAnn) > 60 then
+		SpecialRadar.announcedAt[key] = now
+		if RADAR_CFG.NOTIFY then
+			local distTxt = finalPos and (" · ห่าง " .. SpecialRadar.formatDistance(finalPos)) or ""
+			pcall(function()
+				StarterGui:SetCore("SendNotification", {
+					Title = string.format("%s %s เกิดแล้ว!", def.icon, def.name),
+					Text = string.format("%s%s (ปักหมุดบนแผนที่แล้ว)", finalZone, distTxt),
+					Duration = 6,
+				})
+			end)
+		end
+	end
+	if refreshUI then
+		refreshUI()
+	end
+end
+
+function SpecialRadar.clearEntity(key)
+	SpecialRadar.active[key] = nil
+	local pin = SpecialRadar.pins[key]
+	if pin then
+		pin.Visible = false
+	end
+	local bb = SpecialRadar.worldBillboards[key]
+	if bb then
+		bb:Destroy()
+		SpecialRadar.worldBillboards[key] = nil
+	end
+	if refreshUI then
+		refreshUI()
+	end
+end
+
+function SpecialRadar.clearAll()
+	if SpecialRadar.pinContainer then
+		SpecialRadar.pinContainer:Destroy()
+		SpecialRadar.pinContainer = nil
+	end
+	table.clear(SpecialRadar.pins)
+	for k, bb in pairs(SpecialRadar.worldBillboards) do
+		bb:Destroy()
+		SpecialRadar.worldBillboards[k] = nil
+	end
+end
+
+function SpecialRadar.ensurePinContainer()
+	local mapUI = PlayerGui:FindFirstChild("MapUI")
+	local canvas = mapUI and mapUI:FindFirstChild("Canvas", true)
+	if not canvas or not canvas:IsA("Frame") then
+		return nil
+	end
+	if SpecialRadar.pinContainer and SpecialRadar.pinContainer.Parent == canvas then
+		return SpecialRadar.pinContainer
+	end
+	if SpecialRadar.pinContainer then
+		SpecialRadar.pinContainer:Destroy()
+		SpecialRadar.pinContainer = nil
+		table.clear(SpecialRadar.pins)
+	end
+	local existing = canvas:FindFirstChild("SuwanaRadarPins")
+	if existing then
+		existing:Destroy()
+	end
+	local container = make("Frame", {
+		Name = "SuwanaRadarPins",
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = 24,
+	}, canvas)
+	SpecialRadar.pinContainer = container
+	return container
+end
+
+function SpecialRadar.getOrCreatePin(def, container)
+	local existing = SpecialRadar.pins[def.key]
+	if existing and existing.Parent == container then
+		return existing
+	end
+	local pin = make("Frame", {
+		Name = "RadarPin_" .. def.key,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(22, 22),
+		BackgroundColor3 = def.color,
+		BorderSizePixel = 0,
+		ZIndex = 25,
+		Visible = false,
+	}, container)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, pin)
+	make("UIStroke", { Color = Color3.new(1, 1, 1), Thickness = 2 }, pin)
+	make("TextLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Text = def.icon, TextSize = 13, ZIndex = 26 }, pin)
+	local tag = make("TextLabel", {
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 0, -2),
+		Size = UDim2.fromOffset(88, 16),
+		BackgroundColor3 = Color3.fromRGB(16, 14, 12),
+		BackgroundTransparency = 0.25,
+		BorderSizePixel = 0,
+		Text = def.short,
+		TextColor3 = def.color,
+		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+		ZIndex = 26,
+	}, pin)
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, tag)
+	SpecialRadar.pins[def.key] = pin
+	return pin
+end
+
+function SpecialRadar.updateWorldBillboard(def, model)
+	local existing = SpecialRadar.worldBillboards[def.key]
+	if not RADAR_CFG.ENABLED or not RADAR_CFG.WORLD_MARKERS or not model or not model.Parent then
+		if existing then
+			existing:Destroy()
+			SpecialRadar.worldBillboards[def.key] = nil
+		end
+		return
+	end
+	local adornee = nil
+	if model:IsA("BasePart") then
+		adornee = model
+	elseif model:IsA("Model") then
+		adornee = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+	end
+	if not adornee then
+		return
+	end
+	if not existing or existing.Parent ~= adornee then
+		if existing then
+			existing:Destroy()
+		end
+		local bb = make("BillboardGui", {
+			Name = "SuwanaRadarBB_" .. def.key,
+			Size = UDim2.fromOffset(140, 36),
+			StudsOffset = Vector3.new(0, 9, 0),
+			AlwaysOnTop = true,
+			LightInfluence = 0,
+			MaxDistance = 2500,
+			Adornee = adornee,
+		}, adornee)
+		local pill = make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor3 = Color3.fromRGB(16, 14, 12),
+			BackgroundTransparency = 0.25,
+			BorderSizePixel = 0,
+		}, bb)
+		make("UICorner", { CornerRadius = UDim.new(0, 6) }, pill)
+		make("UIStroke", { Color = def.color, Thickness = 1.5 }, pill)
+		make("TextLabel", {
+			Name = "Lbl",
+			BackgroundTransparency = 1,
+			Size = UDim2.fromScale(1, 1),
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+			TextColor3 = def.color,
+			Text = def.icon .. " " .. def.name,
+		}, pill)
+		SpecialRadar.worldBillboards[def.key] = bb
+		existing = bb
+	end
+	local lbl = existing:FindFirstChild("Lbl", true)
+	if lbl then
+		lbl.Text = string.format("%s %s (%s)", def.icon, def.short, SpecialRadar.formatDistance(SpecialRadar.getModelPos(model)))
+	end
+end
+
+function SpecialRadar.scanOnce()
+	local now = os.clock()
+	for _, def in ipairs(SpecialRadar.ENTITY_DEFS) do
+		local foundInst = nil
+		if def.tag then
+			for _, inst in ipairs(CollectionService:GetTagged(def.tag)) do
+				if inst:IsDescendantOf(workspace) then
+					foundInst = inst
+					break
+				end
+			end
+		end
+		if not foundInst and def.modelName then
+			local m = workspace:FindFirstChild(def.modelName)
+			if m then
+				foundInst = m
+			end
+		end
+		if foundInst then
+			local pos = SpecialRadar.getModelPos(foundInst)
+			local entry = SpecialRadar.active[def.key]
+			if not entry then
+				SpecialRadar.reportSpawn(def.key, pos, nil, now + def.defaultTTL, false)
+				entry = SpecialRadar.active[def.key]
+			else
+				if pos then
+					entry.pos = pos
+					entry.zone = SpecialRadar.nearestTownName(pos)
+				end
+				entry.seenAt = now
+			end
+			if entry then
+				entry.model = foundInst
+			end
+			SpecialRadar.updateWorldBillboard(def, foundInst)
+		else
+			local entry = SpecialRadar.active[def.key]
+			if entry then
+				if entry.model and not entry.model.Parent then
+					SpecialRadar.clearEntity(def.key)
+				elseif now >= entry.expiresAt then
+					SpecialRadar.clearEntity(def.key)
+				else
+					SpecialRadar.updateWorldBillboard(def, nil)
+				end
+			end
+		end
+	end
+
+	if RADAR_CFG.ENABLED and RADAR_CFG.MAP_PINS then
+		local container = SpecialRadar.ensurePinContainer()
+		if container then
+			local wb = SpecialRadar.worldBounds
+			for _, def in ipairs(SpecialRadar.ENTITY_DEFS) do
+				local entry = SpecialRadar.active[def.key]
+				local pin = SpecialRadar.pins[def.key]
+				if entry and entry.pos then
+					pin = SpecialRadar.getOrCreatePin(def, container)
+					local u = math.clamp((entry.pos.X - wb.X0) / wb.Size, 0.01, 0.99)
+					local v = math.clamp((entry.pos.Z - wb.Z0) / wb.Size, 0.01, 0.99)
+					pin.Position = UDim2.fromScale(u, v)
+					pin.Visible = true
+				elseif pin then
+					pin.Visible = false
+				end
+			end
+		end
+	elseif SpecialRadar.pinContainer then
+		for _, pin in pairs(SpecialRadar.pins) do
+			pin.Visible = false
+		end
+	end
+	if refreshUI then
+		refreshUI()
+	end
+end
+
+-- =========================================================
+-- [MODULE 8] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 21)
 -- =========================================================
 local function stopAll()
 	if not running then
@@ -2487,6 +3308,7 @@ local function stopAll()
 	table.clear(threads)
 	OreESP.clearAll()
 	HorseStamina.clearAll()
+	SpecialRadar.clearAll()
 	AutoCultivation.sprintingNow = false
 	AutoFishing.setMouseHeld(false)
 	local _, hum, hrp = AutoMiner.getCharParts()
@@ -2535,7 +3357,7 @@ local panel = make("Frame", {
 	Name = "MainPanel",
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(386, 480),
+	Size = UDim2.fromOffset(420, 505),
 	BackgroundColor3 = Color.WoodDeep,
 	BorderSizePixel = 0,
 	Visible = false,
@@ -2559,7 +3381,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v7.2 (หน้า 2)",
+	Text = "เมนูเสริม v7.6 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -2647,7 +3469,7 @@ local function createTab(id, order, labelText, tabCount)
 		AutoButtonColor = false,
 		FontFace = ThaiUI.Font.BodyBold,
 		Text = labelText,
-		TextSize = 11,
+		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
 	}, tabBar)
@@ -2676,12 +3498,13 @@ local function createTab(id, order, labelText, tabCount)
 	return page
 end
 
-local autoPage = createTab("auto", 1, "🍚กิน", 6)
-local espPage = createTab("esp", 2, "💎แร่", 6)
-local horsePage = createTab("horse", 3, "🐎ม้า", 6)
-local minerPage = createTab("miner", 4, "⛏️ขุด", 6)
-local cultPage = createTab("cult", 5, "🥋ฝึก", 6)
-local fishPage = createTab("fish", 6, "🎣ปลา", 6)
+local autoPage = createTab("auto", 1, "🍚กิน", 7)
+local espPage = createTab("esp", 2, "💎แร่", 7)
+local horsePage = createTab("horse", 3, "🐎ม้า", 7)
+local minerPage = createTab("miner", 4, "⛏️ขุด", 7)
+local cultPage = createTab("cult", 5, "🥋ฝึก", 7)
+local fishPage = createTab("fish", 6, "🎣ปลา", 7)
+local radarPage = createTab("radar", 7, "📡บอส", 7)
 
 local function selectTab(id)
 	for tid, t in pairs(tabs) do
@@ -2839,9 +3662,30 @@ end
 local hungerCard = makeStatCard(1, "ข้าว (ช่อง 1)", Color.Ember)
 local thirstCard = makeStatCard(2, "น้ำ (ช่อง 2)", Color.IndigoBright)
 
-local toggleAutoBtn = make("TextButton", {
+local weatherCard = make("Frame", {
 	LayoutOrder = 2,
-	Size = UDim2.new(1, 0, 0, 40),
+	Size = UDim2.new(1, 0, 0, 34),
+	BackgroundColor3 = Color.Wood,
+	BorderSizePixel = 0,
+}, autoPage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, weatherCard)
+ThaiUI.stroke(weatherCard, Color.WoodLine, 1, 0.25)
+
+local weatherLbl = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 0),
+	Size = UDim2.new(1, -20, 1, 0),
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "🌡 50 · ปกติ · 👒✗ 🧣✗ · เย็น:0 อุ่น:0",
+	TextSize = 11,
+	TextColor3 = Color.IvoryDim,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, weatherCard)
+
+local toggleAutoBtn = make("TextButton", {
+	LayoutOrder = 3,
+	Size = UDim2.new(1, 0, 0, 36),
 	BorderSizePixel = 0,
 	AutoButtonColor = false,
 	FontFace = ThaiUI.Font.Heading,
@@ -2851,20 +3695,75 @@ local toggleAutoBtn = make("TextButton", {
 make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleAutoBtn)
 local autoStroke = ThaiUI.stroke(toggleAutoBtn, Color.Gold, 1.2, 0.35)
 
-makeStepperRow(autoPage, 3, "กินข้าวเมื่อต่ำกว่า", "%", 5, 95, 5,
+local weatherRow = make("Frame", {
+	LayoutOrder = 4,
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundTransparency = 1,
+}, autoPage)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 4),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, weatherRow)
+
+local weatherFoodBtn = make("TextButton", {
+	LayoutOrder = 1,
+	Size = UDim2.new(0.37, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, weatherRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, weatherFoodBtn)
+
+local weatherWearBtn = make("TextButton", {
+	LayoutOrder = 2,
+	Size = UDim2.new(0.37, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, weatherRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, weatherWearBtn)
+
+local equipNowBtn = make("TextButton", {
+	LayoutOrder = 3,
+	Size = UDim2.new(0.26, -2, 1, 0),
+	BackgroundColor3 = Color.GoldDim,
+	BorderSizePixel = 0,
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "ใส่หมวก+ผ้า",
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, weatherRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, equipNowBtn)
+
+makeStepperRow(autoPage, 5, "กินข้าวเมื่อต่ำกว่า", "%", 5, 95, 5,
 	function() return AUTO_CFG.HUNGER_THRESHOLD end,
 	function(v) AUTO_CFG.HUNGER_THRESHOLD = v end,
 	AutoConsume.evaluateAndConsume
 )
-makeStepperRow(autoPage, 4, "กินน้ำเมื่อต่ำกว่า", "%", 5, 95, 5,
+makeStepperRow(autoPage, 6, "กินน้ำเมื่อต่ำกว่า", "%", 5, 95, 5,
 	function() return AUTO_CFG.THIRST_THRESHOLD end,
 	function(v) AUTO_CFG.THIRST_THRESHOLD = v end,
 	AutoConsume.evaluateAndConsume
 )
+makeStepperRow(autoPage, 7, "กินแก้ร้อนเมื่อ ≥", "°", 60, 95, 5,
+	function() return AUTO_CFG.TEMP_HOT_THRESHOLD end,
+	function(v) AUTO_CFG.TEMP_HOT_THRESHOLD = v end,
+	AutoConsume.evaluateAndConsume
+)
+makeStepperRow(autoPage, 8, "กินแก้หนาวเมื่อ ≤", "°", 5, 40, 5,
+	function() return AUTO_CFG.TEMP_COLD_THRESHOLD end,
+	function(v) AUTO_CFG.TEMP_COLD_THRESHOLD = v end,
+	AutoConsume.evaluateAndConsume
+)
 
 local testRow = make("Frame", {
-	LayoutOrder = 5,
-	Size = UDim2.new(1, 0, 0, 32),
+	LayoutOrder = 9,
+	Size = UDim2.new(1, 0, 0, 30),
 	BackgroundTransparency = 1,
 }, autoPage)
 make("UIListLayout", {
@@ -2900,13 +3799,13 @@ make("UICorner", { CornerRadius = UDim.new(0, 6) }, testWaterBtn)
 ThaiUI.stroke(testWaterBtn, Color.IndigoBright, 1, 0.3)
 
 make("TextLabel", {
-	LayoutOrder = 6,
-	Size = UDim2.new(1, 0, 0, 26),
+	LayoutOrder = 10,
+	Size = UDim2.new(1, 0, 0, 28),
 	BackgroundTransparency = 1,
 	TextWrapped = true,
 	FontFace = ThaiUI.Font.Body,
-	Text = "วางข้าวไว้แถบด่วนช่อง 1 และน้ำไว้ช่อง 2",
-	TextSize = 11,
+	Text = "ข้าวช่อง 1 น้ำช่อง 2 · น้ำแข็งไส/น้ำขิง/หมวกสาน/ผ้าห่มไว้ในกระเป๋าได้เลย",
+	TextSize = 10,
 	TextColor3 = Color.IvoryDim,
 }, autoPage)
 
@@ -3502,7 +4401,7 @@ make("UIListLayout", {
 
 local fishAutoSellBtn = make("TextButton", {
 	LayoutOrder = 1,
-	Size = UDim2.new(0.38, -3, 1, 0),
+	Size = UDim2.new(0.26, -3, 1, 0),
 	BorderSizePixel = 0,
 	AutoButtonColor = false,
 	FontFace = ThaiUI.Font.BodyBold,
@@ -3513,7 +4412,7 @@ make("UICorner", { CornerRadius = UDim.new(0, 6) }, fishAutoSellBtn)
 
 local fishFastSellBtn = make("TextButton", {
 	LayoutOrder = 2,
-	Size = UDim2.new(0.34, -3, 1, 0),
+	Size = UDim2.new(0.25, -3, 1, 0),
 	BorderSizePixel = 0,
 	AutoButtonColor = false,
 	FontFace = ThaiUI.Font.BodyBold,
@@ -3522,9 +4421,20 @@ local fishFastSellBtn = make("TextButton", {
 }, fishActRow)
 make("UICorner", { CornerRadius = UDim.new(0, 6) }, fishFastSellBtn)
 
-local fishSellNowBtn = make("TextButton", {
+local fishRestockBtn = make("TextButton", {
 	LayoutOrder = 3,
-	Size = UDim2.new(0.28, -2, 1, 0),
+	Size = UDim2.new(0.26, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, fishActRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, fishRestockBtn)
+
+local fishSellNowBtn = make("TextButton", {
+	LayoutOrder = 4,
+	Size = UDim2.new(0.23, -1, 1, 0),
 	BackgroundColor3 = Color.WoodLight,
 	BorderSizePixel = 0,
 	FontFace = ThaiUI.Font.BodyBold,
@@ -3558,6 +4468,123 @@ make("TextLabel", {
 	TextSize = 10,
 	TextColor3 = Color.IvoryDim,
 }, fishPage)
+
+-- Tab 7 UI: SpecialRadar
+local toggleRadarBtn = make("TextButton", {
+	LayoutOrder = 1,
+	Size = UDim2.new(1, 0, 0, 36),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.Heading,
+	TextSize = 14,
+	TextColor3 = Color.Ivory,
+}, radarPage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleRadarBtn)
+local radarStroke = ThaiUI.stroke(toggleRadarBtn, Color.Gold, 1.2, 0.35)
+
+local radarOptRow = make("Frame", {
+	LayoutOrder = 2,
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundTransparency = 1,
+}, radarPage)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 4),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, radarOptRow)
+
+local radarPinBtn = make("TextButton", {
+	LayoutOrder = 1,
+	Size = UDim2.new(0.34, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, radarOptRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, radarPinBtn)
+
+local radarWorldBtn = make("TextButton", {
+	LayoutOrder = 2,
+	Size = UDim2.new(0.33, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, radarOptRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, radarWorldBtn)
+
+local radarNotifyBtn = make("TextButton", {
+	LayoutOrder = 3,
+	Size = UDim2.new(0.33, -2, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, radarOptRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, radarNotifyBtn)
+
+local radarListFrame = make("ScrollingFrame", {
+	LayoutOrder = 3,
+	Size = UDim2.new(1, 0, 0, 260),
+	BackgroundColor3 = Color.WoodBlack,
+	BackgroundTransparency = 0.25,
+	BorderSizePixel = 0,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = Color.Gold,
+}, radarPage)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, radarListFrame)
+make("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, radarListFrame)
+make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) }, radarListFrame)
+
+for idx, def in ipairs(SpecialRadar.ENTITY_DEFS) do
+	local row = make("Frame", {
+		LayoutOrder = idx,
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundColor3 = Color.Wood,
+		BorderSizePixel = 0,
+	}, radarListFrame)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, row)
+	ThaiUI.stroke(row, def.color, 1, 0.55)
+	make("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, 0),
+		Size = UDim2.new(0.46, 0, 1, 0),
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = def.icon .. " " .. def.name,
+		TextSize = 11,
+		TextColor3 = def.color,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+	local sLbl = make("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.new(0.46, 0, 0, 0),
+		Size = UDim2.new(0.54, -8, 1, 0),
+		FontFace = ThaiUI.Font.Body,
+		Text = "ยังไม่พบ",
+		TextSize = 10,
+		TextColor3 = Color.IvoryDim,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+	SpecialRadar.rowLabels[def.key] = sLbl
+end
+
+make("TextLabel", {
+	LayoutOrder = 4,
+	Size = UDim2.new(1, 0, 0, 26),
+	BackgroundTransparency = 1,
+	TextWrapped = true,
+	FontFace = ThaiUI.Font.Body,
+	Text = "ปักหมุดอัตโนมัติทั้ง Minimap และแผนที่ใหญ่ (M) เมื่อตัวพิเศษเกิด",
+	TextSize = 10,
+	TextColor3 = Color.IvoryDim,
+}, radarPage)
 
 -- Slot #18 tile in MainMenu
 menuTile = make("TextButton", {
@@ -3636,10 +4663,26 @@ end))
 refreshUI = function()
 	local h = AutoConsume.readPercent("Hunger")
 	local t = AutoConsume.readPercent("Thirst")
+	local temp = AutoConsume.readBodyTemp()
+	local tempInt = math.floor(temp + 0.5)
+	local hatTag = AutoConsume.isWearing("head", "straw_hat") and "✓" or "✗"
+	local blkTag = AutoConsume.isWearing("body", "blanket") and "✓" or "✗"
+	local coolCnt = AutoConsume.countBagItems(COOLER_ITEMS)
+	local warmCnt = AutoConsume.countBagItems(WARMER_ITEMS)
+
 	hungerCard.valueLabel.Text = math.floor(h + 0.5) .. "%"
 	hungerCard.fill.Size = UDim2.fromScale(h / 100, 1)
 	thirstCard.valueLabel.Text = math.floor(t + 0.5) .. "%"
 	thirstCard.fill.Size = UDim2.fromScale(t / 100, 1)
+
+	weatherLbl.Text = string.format("🌡 %d · %s · 👒%s 🧣%s · เย็น:%d อุ่น:%d", tempInt, AutoConsume.readDayTypeLabel(), hatTag, blkTag, coolCnt, warmCnt)
+	if temp >= AUTO_CFG.TEMP_HOT_THRESHOLD then
+		weatherLbl.TextColor3 = Color.Ember
+	elseif temp <= AUTO_CFG.TEMP_COLD_THRESHOLD then
+		weatherLbl.TextColor3 = Color.IndigoBright
+	else
+		weatherLbl.TextColor3 = Color.IvoryDim
+	end
 
 	if AUTO_CFG.ENABLED then
 		toggleAutoBtn.BackgroundColor3 = Color.Jade
@@ -3650,6 +4693,11 @@ refreshUI = function()
 		autoStroke.Color = Color.OxbloodBright
 		toggleAutoBtn.Text = "○ ออโต้กิน: ปิดอยู่"
 	end
+
+	weatherFoodBtn.BackgroundColor3 = AUTO_CFG.AUTO_WEATHER_FOOD and Color.Indigo or Color.WoodLight
+	weatherFoodBtn.Text = AUTO_CFG.AUTO_WEATHER_FOOD and "แก้ร้อน/หนาว: เปิด" or "แก้ร้อน/หนาว: ปิด"
+	weatherWearBtn.BackgroundColor3 = AUTO_CFG.AUTO_WEATHER_WEAR and Color.Jade or Color.WoodLight
+	weatherWearBtn.Text = AUTO_CFG.AUTO_WEATHER_WEAR and "ออโต้หมวก+ผ้า: เปิด" or "ออโต้หมวก+ผ้า: ปิด"
 
 	if ESP_CFG.ENABLED then
 		toggleEspBtn.BackgroundColor3 = Color.Jade
@@ -3753,9 +4801,42 @@ refreshUI = function()
 		toggleFishBtn.Text = "○ ออโต้ตกปลา: ปิดอยู่"
 	end
 	fishAutoSellBtn.BackgroundColor3 = FISH_CFG.AUTO_SELL and Color.Indigo or Color.WoodLight
-	fishAutoSellBtn.Text = FISH_CFG.AUTO_SELL and "เต็ม→ขาย: เปิด" or "เต็ม→ขาย: ปิด"
+	fishAutoSellBtn.Text = FISH_CFG.AUTO_SELL and "เต็ม→ขาย: ✓" or "เต็ม→ขาย: ✗"
 	fishFastSellBtn.BackgroundColor3 = FISH_CFG.FAST_SELL and Color.Jade or Color.WoodLight
 	fishFastSellBtn.Text = FISH_CFG.FAST_SELL and "ขายทันที ⚡" or "กด UI จริง"
+	fishRestockBtn.BackgroundColor3 = FISH_CFG.AUTO_RESTOCK and Color.GoldDim or Color.WoodLight
+	fishRestockBtn.Text = FISH_CFG.AUTO_RESTOCK and "เติมเสบียง: ✓" or "เติมเสบียง: ✗"
+
+	local radarActiveCnt = 0
+	for _, def in ipairs(SpecialRadar.ENTITY_DEFS) do
+		local entry = SpecialRadar.active[def.key]
+		local lbl = SpecialRadar.rowLabels[def.key]
+		if entry then
+			radarActiveCnt += 1
+			if lbl then
+				lbl.Text = string.format("● %s (%s)", entry.zone, SpecialRadar.formatDistance(entry.pos))
+				lbl.TextColor3 = Color.JadeBright
+			end
+		elseif lbl then
+			lbl.Text = "ยังไม่พบ"
+			lbl.TextColor3 = Color.IvoryDim
+		end
+	end
+	if RADAR_CFG.ENABLED then
+		toggleRadarBtn.BackgroundColor3 = Color.Jade
+		radarStroke.Color = Color.JadeBright
+		toggleRadarBtn.Text = string.format("● เรดาร์บอส/พระ: เปิด (พบ %d)", radarActiveCnt)
+	else
+		toggleRadarBtn.BackgroundColor3 = Color.Oxblood
+		radarStroke.Color = Color.OxbloodBright
+		toggleRadarBtn.Text = "○ เรดาร์บอส/พระ: ปิดอยู่"
+	end
+	radarPinBtn.BackgroundColor3 = RADAR_CFG.MAP_PINS and Color.Indigo or Color.WoodLight
+	radarPinBtn.Text = RADAR_CFG.MAP_PINS and "หมุดแผนที่: เปิด" or "หมุดแผนที่: ปิด"
+	radarWorldBtn.BackgroundColor3 = RADAR_CFG.WORLD_MARKERS and Color.Indigo or Color.WoodLight
+	radarWorldBtn.Text = RADAR_CFG.WORLD_MARKERS and "ป้าย 3D: เปิด" or "ป้าย 3D: ปิด"
+	radarNotifyBtn.BackgroundColor3 = RADAR_CFG.NOTIFY and Color.GoldDim or Color.WoodLight
+	radarNotifyBtn.Text = RADAR_CFG.NOTIFY and "แจ้งเตือน: เปิด" or "แจ้งเตือน: ปิด"
 
 	local activeCount = (AUTO_CFG.ENABLED and 1 or 0)
 		+ (ESP_CFG.ENABLED and 1 or 0)
@@ -3763,6 +4844,7 @@ refreshUI = function()
 		+ (MINER_CFG.ENABLED and 1 or 0)
 		+ (CULT_CFG.ENABLED and 1 or 0)
 		+ (FISH_CFG.ENABLED and 1 or 0)
+		+ (RADAR_CFG.ENABLED and 1 or 0)
 	tileBadge.Visible = activeCount > 0
 	tileBadge.Text = activeCount .. " ON"
 end
@@ -3809,6 +4891,31 @@ table.insert(connections, toggleAutoBtn.Activated:Connect(function()
 		AutoConsume.evaluateAndConsume()
 	end
 	refreshUI()
+end))
+table.insert(connections, weatherFoodBtn.Activated:Connect(function()
+	AUTO_CFG.AUTO_WEATHER_FOOD = not AUTO_CFG.AUTO_WEATHER_FOOD
+	AutoConsume.weatherBackoff.hot = 0
+	AutoConsume.weatherBackoff.cold = 0
+	if AUTO_CFG.AUTO_WEATHER_FOOD then
+		AutoConsume.evaluateAndConsume()
+	end
+	refreshUI()
+end))
+table.insert(connections, weatherWearBtn.Activated:Connect(function()
+	AUTO_CFG.AUTO_WEATHER_WEAR = not AUTO_CFG.AUTO_WEATHER_WEAR
+	if AUTO_CFG.AUTO_WEATHER_WEAR then
+		table.clear(AutoConsume.lastWearTry)
+		task.spawn(function()
+			AutoConsume.ensureWeatherWear(false)
+		end)
+	end
+	refreshUI()
+end))
+table.insert(connections, equipNowBtn.Activated:Connect(function()
+	task.spawn(function()
+		AutoConsume.ensureWeatherWear(true)
+		refreshUI()
+	end)
 end))
 table.insert(connections, testFoodBtn.Activated:Connect(function()
 	AutoConsume.useSlot(AUTO_CFG.FOOD_SLOT)
@@ -4026,9 +5133,146 @@ table.insert(connections, fishFastSellBtn.Activated:Connect(function()
 	FISH_CFG.FAST_SELL = not FISH_CFG.FAST_SELL
 	refreshUI()
 end))
+table.insert(connections, fishRestockBtn.Activated:Connect(function()
+	FISH_CFG.AUTO_RESTOCK = not FISH_CFG.AUTO_RESTOCK
+	AutoFishing.lastRestockAt = 0
+	refreshUI()
+end))
 table.insert(connections, fishSellNowBtn.Activated:Connect(function()
 	task.spawn(AutoFishing.sellAllFishNow)
 end))
+
+-- SpecialRadar UI & remote listeners
+table.insert(connections, toggleRadarBtn.Activated:Connect(function()
+	RADAR_CFG.ENABLED = not RADAR_CFG.ENABLED
+	if not RADAR_CFG.ENABLED then
+		for _, pin in pairs(SpecialRadar.pins) do
+			pin.Visible = false
+		end
+		for k, bb in pairs(SpecialRadar.worldBillboards) do
+			bb:Destroy()
+			SpecialRadar.worldBillboards[k] = nil
+		end
+	else
+		SpecialRadar.scanOnce()
+	end
+	refreshUI()
+end))
+table.insert(connections, radarPinBtn.Activated:Connect(function()
+	RADAR_CFG.MAP_PINS = not RADAR_CFG.MAP_PINS
+	SpecialRadar.scanOnce()
+end))
+table.insert(connections, radarWorldBtn.Activated:Connect(function()
+	RADAR_CFG.WORLD_MARKERS = not RADAR_CFG.WORLD_MARKERS
+	SpecialRadar.scanOnce()
+end))
+table.insert(connections, radarNotifyBtn.Activated:Connect(function()
+	RADAR_CFG.NOTIFY = not RADAR_CFG.NOTIFY
+	refreshUI()
+end))
+
+do
+	local wm = ReplicatedStorage:FindFirstChild("WanderingMonk")
+	local wmEv = wm and wm:FindFirstChild("Remotes") and wm.Remotes:FindFirstChild("Event")
+	if wmEv and wmEv:IsA("RemoteEvent") then
+		table.insert(connections, wmEv.OnClientEvent:Connect(function(kind, payload)
+			if not RADAR_CFG.ENABLED or type(payload) ~= "table" then return end
+			if kind == "MonkFX" and typeof(payload.pos) == "Vector3" then
+				SpecialRadar.reportSpawn("monk", payload.pos, SpecialRadar.nearestTownName(payload.pos), os.clock() + 660, true)
+			elseif kind == "Notice" and type(payload.text) == "string" then
+				if string.find(payload.text, "จากไป", 1, true) or string.find(payload.text, "ออกเดินทาง", 1, true) then
+					SpecialRadar.clearEntity("monk")
+				else
+					local townName, townPos = SpecialRadar.matchTown(payload.text)
+					if townName or string.find(payload.text, "ธุดงค์", 1, true) or string.find(payload.text, "หลวงพ่อ", 1, true) then
+						SpecialRadar.reportSpawn("monk", townPos, townName or "สุ่มตามเมือง", os.clock() + 720, true)
+					end
+				end
+			end
+		end))
+	end
+	local gb = ReplicatedStorage:FindFirstChild("GarudaBoss")
+	local gbEv = gb and gb:FindFirstChild("Remotes") and gb.Remotes:FindFirstChild("Event")
+	if gbEv and gbEv:IsA("RemoteEvent") then
+		table.insert(connections, gbEv.OnClientEvent:Connect(function(kind, payload)
+			if not RADAR_CFG.ENABLED then return end
+			if kind == "Appear" and type(payload) == "table" then
+				local p = (typeof(payload.p) == "Vector3") and payload.p or nil
+				local rem = math.max(60, (tonumber(payload.endsAt) or 0) - workspace:GetServerTimeNow())
+				SpecialRadar.reportSpawn("garuda", p, p and SpecialRadar.nearestTownName(p) or "สุ่มทั่วแมพ", os.clock() + rem, true)
+			elseif kind == "Defeat" or kind == "End" or kind == "Despawn" then
+				SpecialRadar.clearEntity("garuda")
+			end
+		end))
+	end
+	local jr = ReplicatedStorage:FindFirstChild("Jaradee")
+	local jrEv = jr and jr:FindFirstChild("Remotes") and jr.Remotes:FindFirstChild("Event")
+	if jrEv and jrEv:IsA("RemoteEvent") then
+		table.insert(connections, jrEv.OnClientEvent:Connect(function(_, sub, msg)
+			if not RADAR_CFG.ENABLED then return end
+			if sub == "spawn" then
+				local def = SpecialRadar.DEF_BY_KEY["jaradee"]
+				SpecialRadar.reportSpawn("jaradee", def.defaultPos, tostring(msg or "บ้านริมบึง"), os.clock() + def.defaultTTL, true)
+			elseif sub == "dead" or sub == "despawn" or sub == "defeat" then
+				SpecialRadar.clearEntity("jaradee")
+			end
+		end))
+	end
+	local pr = ReplicatedStorage:FindFirstChild("PretaBoss")
+	local prEv = pr and pr:FindFirstChild("Remotes") and pr.Remotes:FindFirstChild("Event")
+	if prEv and prEv:IsA("RemoteEvent") then
+		table.insert(connections, prEv.OnClientEvent:Connect(function(kind, a2)
+			if not RADAR_CFG.ENABLED then return end
+			if kind == "Announce" and type(a2) == "string" then
+				if string.find(a2, "ปราบ", 1, true) or string.find(a2, "หายไป", 1, true) or string.find(a2, "จากไป", 1, true) then
+					SpecialRadar.clearEntity("preta")
+				elseif string.find(a2, "ปรากฏ", 1, true) or string.find(a2, "โผล่", 1, true) or string.find(a2, "เปรต", 1, true) then
+					local townName, townPos = SpecialRadar.matchTown(a2)
+					SpecialRadar.reportSpawn("preta", townPos, townName or "กลางคืน 19-05 น.", os.clock() + 1200, true)
+				end
+			end
+		end))
+	end
+	local tg = ReplicatedStorage:FindFirstChild("TigerSpiritBoss")
+	local tgEv = tg and tg:FindFirstChild("Remotes") and tg.Remotes:FindFirstChild("Event")
+	if tgEv and tgEv:IsA("RemoteEvent") then
+		table.insert(connections, tgEv.OnClientEvent:Connect(function(kind, a2)
+			if not RADAR_CFG.ENABLED then return end
+			if kind == "Appeared" or kind == "BossSpawn" then
+				local p = (typeof(a2) == "Vector3") and a2 or ((type(a2) == "table" and typeof(a2.pos) == "Vector3") and a2.pos or nil)
+				SpecialRadar.reportSpawn("tiger", p, p and SpecialRadar.nearestTownName(p) or "แท่นบูชา", os.clock() + 1800, true)
+			elseif kind == "Defeated" or kind == "Despawn" or kind == "BossEnd" then
+				SpecialRadar.clearEntity("tiger")
+			end
+		end))
+	end
+	local bk = ReplicatedStorage:FindFirstChild("BoneKing")
+	local bkEv = bk and bk:FindFirstChild("Remotes") and bk.Remotes:FindFirstChild("Event")
+	if bkEv and bkEv:IsA("RemoteEvent") then
+		table.insert(connections, bkEv.OnClientEvent:Connect(function(kind, sub)
+			if not RADAR_CFG.ENABLED then return end
+			if sub == "spawn" or kind == "Appear" then
+				local def = SpecialRadar.DEF_BY_KEY["boneking"]
+				SpecialRadar.reportSpawn("boneking", def.defaultPos, def.defaultZone, os.clock() + def.defaultTTL, true)
+			elseif sub == "dead" or sub == "despawn" or kind == "End" then
+				SpecialRadar.clearEntity("boneking")
+			end
+		end))
+	end
+	local ng = ReplicatedStorage:FindFirstChild("NagaBoss")
+	local ngEv = ng and ng:FindFirstChild("Remotes") and ng.Remotes:FindFirstChild("Event")
+	if ngEv and ngEv:IsA("RemoteEvent") then
+		table.insert(connections, ngEv.OnClientEvent:Connect(function(kind, a2)
+			if not RADAR_CFG.ENABLED then return end
+			if kind == "Spawn" or kind == "Appear" or kind == "BossStart" then
+				local p = (type(a2) == "table" and typeof(a2.pos) == "Vector3") and a2.pos or nil
+				SpecialRadar.reportSpawn("naga", p, p and SpecialRadar.nearestTownName(p) or "จุดอัญเชิญ", os.clock() + 900, true)
+			elseif kind == "End" or kind == "Defeat" or kind == "Despawn" then
+				SpecialRadar.clearEntity("naga")
+			end
+		end))
+	end
+end
 table.insert(connections, UserInputService.WindowFocusReleased:Connect(function()
 	AutoFishing.mouseHeld = false
 end))
@@ -4038,12 +5282,23 @@ table.insert(connections, BagSync.OnClientEvent:Connect(function(data)
 	end
 	if type(data.hb0) == "number" and data.hb0 >= 1 then
 		AutoFishing.bagHb0 = math.floor(data.hb0)
+		AutoConsume.bagHb0 = math.floor(data.hb0)
+	end
+	if type(data.eq) == "table" then
+		AutoConsume.eqState = data.eq
 	end
 	if type(data.cap) == "number" then
 		AutoFishing.bagCap = math.max(1, math.floor(data.cap))
 	end
 	AutoFishing.bagOverflow = tonumber(data.overflow) or 0
 	if type(data.bag) == "table" then
+		AutoConsume.bagItems = data.bag
+		AutoConsume.hasBagSynced = true
+		if AUTO_CFG.AUTO_WEATHER_WEAR then
+			task.spawn(function()
+				AutoConsume.ensureWeatherWear(false)
+			end)
+		end
 		local used, fishCount, fishValue = 0, 0, 0
 		local limit = math.max(AutoFishing.bagCap, AutoFishing.bagHb0)
 		for i = 1, limit do
@@ -4067,6 +5322,7 @@ table.insert(connections, BagSync.OnClientEvent:Connect(function(data)
 		AutoFishing.fishInBag = fishCount
 		AutoFishing.fishTotalValue = fishValue
 		AutoFishing.hasBagSynced = true
+		AutoFishing.lastBagSyncAt = os.clock()
 		refreshUI()
 	end
 end))
@@ -4076,8 +5332,12 @@ table.insert(connections, FishBuyerOpen.OnClientEvent:Connect(function(data)
 		AutoFishing.lastBuyerAt = os.clock()
 	end
 end))
-pcall(function()
-	BagAction:FireServer("ready")
+task.delay(1.5, function()
+	if running and not AutoFishing.hasBagSynced then
+		pcall(function()
+			BagAction:FireServer("ready")
+		end)
+	end
 end)
 
 local function onStatChanged()
@@ -4086,6 +5346,15 @@ local function onStatChanged()
 end
 table.insert(connections, LocalPlayer:GetAttributeChangedSignal("Hunger"):Connect(onStatChanged))
 table.insert(connections, LocalPlayer:GetAttributeChangedSignal("Thirst"):Connect(onStatChanged))
+table.insert(connections, LocalPlayer:GetAttributeChangedSignal("BodyTemp"):Connect(onStatChanged))
+table.insert(connections, LocalPlayer.CharacterAdded:Connect(function()
+	task.delay(2.0, function()
+		if running and AUTO_CFG.AUTO_WEATHER_WEAR then
+			table.clear(AutoConsume.lastWearTry)
+			AutoConsume.ensureWeatherWear(false)
+		end
+	end)
+end))
 
 if GUI_TOGGLE_KEY then
 	table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
@@ -4131,5 +5400,15 @@ end))
 table.insert(threads, task.spawn(function()
 	while running do
 		AutoFishing.stepLoop()
+	end
+end))
+
+table.insert(threads, task.spawn(function()
+	SpecialRadar.scanOnce()
+	while running do
+		task.wait(RADAR_CFG.POLL_INTERVAL)
+		if running and RADAR_CFG.ENABLED then
+			SpecialRadar.scanOnce()
+		end
 	end
 end))

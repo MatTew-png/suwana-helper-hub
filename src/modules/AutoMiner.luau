@@ -86,6 +86,7 @@ function AutoMiner.new(overrides: { [string]: any }?)
 		currentTarget = nil :: Model?,
 		statusText = "ปิดอยู่",
 		lastSwingAt = 0,
+		swingSeq = 0,
 		lastJumpAt = 0,
 		running = false,
 		connections = {} :: { RBXScriptConnection },
@@ -404,7 +405,8 @@ function AutoMiner:mineNodeInReach(node: Model)
 		local waitLeft = (self.lastSwingAt + mineTime + 0.05) - now
 		if waitLeft <= 0 then
 			self.lastSwingAt = now
-			self.swingRequest:FireServer(node)
+			self.swingSeq = (self.swingSeq or 0) + 1
+			self.swingRequest:FireServer(node, self.swingSeq)
 			task.wait(0.08)
 		else
 			task.wait(math.min(waitLeft, 0.15))
