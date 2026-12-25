@@ -179,7 +179,7 @@ local MINER_CFG = {
 	AVOID_OTHER_PLAYERS = true,
 	AVOID_PREDATORS = true,
 	ROADMAP_ENABLED = false,
-	RETURN_MODE = "carriage",
+	RETURN_MODE = "respawn",
 }
 
 local CLAIM_FILE = "suwana_ore_claims.json"
@@ -1270,18 +1270,35 @@ function AutoMiner.mineNodeInReach(node)
 	local info = type(oreId) == "string" and OreConfig.Ores[oreId] or nil
 	local oreName = (info and info.name) or tostring(oreId)
 	local mineTime = (info and info.mineTime) or (OreConfig.Settings and OreConfig.Settings.AirSwingTime) or 1.0
+	local oreHp = (info and tonumber(info.hp)) or 200
+	local startAt = os.clock()
+	local swingCount = 0
 
 	AutoMiner.setStatus("กำลังขุด: " .. oreName)
 	while running and MINER_CFG.ENABLED do
-		local _, hum, hrp = AutoMiner.getCharParts()
+		local char, hum, hrp = AutoMiner.getCharParts()
 		local tool, lv = AutoMiner.getHeldPickaxe()
-		if not hum or not hrp or not tool then
+		if not char or not hum or not hrp or not tool then
 			return
 		end
 		if not AutoMiner.isNodeMineable(node, lv) then
 			return
 		end
-		if AutoMiner.distToNode(node, hrp.Position) > AutoMiner.getSwingReach() + 0.4 then
+		local dist, center = AutoMiner.distToNode(node, hrp.Position)
+		if dist > AutoMiner.getSwingReach() + 0.4 then
+			return
+		end
+		if not AutoMiner.hasClearLine(hrp.Position, center, char, node) then
+			AutoMiner.blacklist[node] = os.clock() + 45
+			AutoMiner.setStatus("มีกำแพงบัง " .. oreName .. " → ข้าม 45 วิ")
+			return
+		end
+		local pickInfo = PickaxeConfig.Get(lv)
+		local pickPower = (pickInfo and tonumber(pickInfo.power)) or 20
+		local maxSwings = math.max(12, math.ceil(oreHp / math.max(1, pickPower)) + 6)
+		if swingCount >= maxSwings or (os.clock() - startAt) > (mineTime * maxSwings + 3.0) then
+			AutoMiner.blacklist[node] = os.clock() + 45
+			AutoMiner.setStatus("ขุดไม่เข้า/ติดบั๊ก → ข้าม " .. oreName .. " 45 วิ")
 			return
 		end
 		hum:MoveTo(hrp.Position)
@@ -1291,6 +1308,7 @@ function AutoMiner.mineNodeInReach(node)
 		local waitLeft = (AutoMiner.lastSwingAt + mineTime + 0.05) - now
 		if waitLeft <= 0 then
 			AutoMiner.lastSwingAt = now
+			swingCount += 1
 			AutoMiner.swingSeq = (AutoMiner.swingSeq or 0) + 1
 			SwingRequest:FireServer(node, AutoMiner.swingSeq)
 			task.wait(0.08)
@@ -1472,8 +1490,8 @@ end
 
 function AutoMiner.walkSimple(targetPos, arriveRadius, label)
 	AutoMiner.setStatus(label)
-	local _, hum, hrp = AutoMiner.getCharParts()
-	if not hum or not hrp then
+	local char, hum, hrp = AutoMiner.getCharParts()
+	if not char or not hum or not hrp then
 		return false
 	end
 	if (hrp.Position - targetPos).Magnitude <= arriveRadius then
@@ -1525,11 +1543,56 @@ function AutoMiner.walkSimple(targetPos, arriveRadius, label)
 	return hum ~= nil and hrp ~= nil and (hrp.Position - targetPos).Magnitude <= (arriveRadius + 4)
 end
 
+function AutoMiner.findNearestStationMaster(origin)
+	local folder = workspace:FindFirstChild("SUWANA_CarriageStations")
+	if not folder then
+		return nil, nil
+	end
+	local bestRoot, bestPrompt, bestDist = nil, nil, math.huge
+	for _, st in ipairs(folder:GetChildren()) do
+		local npc = st:FindFirstChild("StationMaster")
+		local root = npc and npc:FindFirstChild("HumanoidRootPart")
+		if root then
+			local d = (root.Position - origin).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestRoot = root
+				local pr = npc:FindFirstChild("CarriagePrompt", true)
+				bestPrompt = (pr and pr:IsA("ProximityPrompt")) and pr or nil
+			end
+		end
+	end
+	return bestRoot, bestPrompt
+end
+
 function AutoMiner.rideCarriage(destId)
 	local cs = ReplicatedStorage:FindFirstChild("CarriageSystem")
 	local req = cs and cs:FindFirstChild("Remotes") and cs.Remotes:FindFirstChild("Request")
 	if not req then
 		return false
+	end
+	local _, _, hrp = AutoMiner.getCharParts()
+	if not hrp then
+		return false
+	end
+	local stationRoot, stationPrompt = AutoMiner.findNearestStationMaster(hrp.Position)
+	if not stationRoot then
+		AutoMiner.setStatus("ไม่พบสถานีเกวียนในระยะ")
+		return false
+	end
+	if (hrp.Position - stationRoot.Position).Magnitude > 14 then
+		if not AutoMiner.walkSimple(stationRoot.Position, 10, "เดินไปสถานีเกวียน...") then
+			return false
+		end
+	end
+	if stationPrompt and stationPrompt.Enabled then
+		local key = (stationPrompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown) and stationPrompt.KeyboardKeyCode or Enum.KeyCode.E
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, key, false, game)
+			task.wait(math.max(0.14, (stationPrompt.HoldDuration or 0) + 0.18))
+			VirtualInputManager:SendKeyEvent(false, key, false, game)
+		end)
+		task.wait(0.3)
 	end
 	local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
 	if not AutoMiner.carriageOwned and money >= 30000 then
@@ -1555,8 +1618,8 @@ function AutoMiner.rideCarriage(destId)
 	local goal = (destId == "mine") and Vector3.new(-5244, 20, -3810) or Vector3.new(-96, 20, -125)
 	local t0 = os.clock()
 	while running and MINER_CFG.ENABLED and (os.clock() - t0) < 260 do
-		local _, _, hrp = AutoMiner.getCharParts()
-		if hrp and (Vector3.new(hrp.Position.X - goal.X, 0, hrp.Position.Z - goal.Z)).Magnitude <= 350 then
+		local _, _, curHrp = AutoMiner.getCharParts()
+		if curHrp and (Vector3.new(curHrp.Position.X - goal.X, 0, curHrp.Position.Z - goal.Z)).Magnitude <= 350 then
 			AutoMiner.setStatus("ถึงสถานีเกวียนแล้ว!")
 			return true
 		end
@@ -1677,12 +1740,16 @@ function AutoMiner.runRoadmapTownCycle()
 				end
 			end
 			if canForge then
-				AutoMiner.setStatus(string.format("ตีบวกอีเต้อ Lv.10 +%d...", target.level))
-				local okUp, resOk = pcall(function()
-					return pfUp:InvokeServer(target.level)
-				end)
-				if okUp and resOk == true then
-					AutoMiner.forgeLevel = target.level
+				local forgeModel = workspace:FindFirstChild("RedCliffForge")
+				local anvil = forgeModel and forgeModel:FindFirstChild("AnvilTop")
+				if anvil and AutoMiner.walkSimple(anvil.Position, 9, "เดินไปทั่งตีเหล็ก...") then
+					AutoMiner.setStatus(string.format("ตีบวกอีเต้อ Lv.10 +%d...", target.level))
+					local okUp, resOk = pcall(function()
+						return pfUp:InvokeServer(target.level)
+					end)
+					if okUp and resOk == true then
+						AutoMiner.forgeLevel = target.level
+					end
 				end
 			end
 		end
@@ -1711,8 +1778,8 @@ function AutoMiner.stepLoop()
 			return
 		end
 	end
-	local _, hum, hrp = AutoMiner.getCharParts()
-	if not hum or not hrp then
+	local char, hum, hrp = AutoMiner.getCharParts()
+	if not char or not hum or not hrp then
 		AutoMiner.setStatus("รอตัวละครเกิด...")
 		task.wait(0.5)
 		return
@@ -1741,7 +1808,8 @@ function AutoMiner.stepLoop()
 		return
 	end
 	AutoMiner.claimNode(target)
-	if AutoMiner.distToNode(target, hrp.Position) <= AutoMiner.getSwingReach() then
+	local distNow, centerNow = AutoMiner.distToNode(target, hrp.Position)
+	if distNow <= AutoMiner.getSwingReach() and AutoMiner.hasClearLine(hrp.Position, centerNow, char, target) then
 		AutoMiner.mineNodeInReach(target)
 	else
 		local arrived = AutoMiner.walkToNode(target)
@@ -2407,8 +2475,8 @@ function AutoFishing.getSellDestination()
 end
 
 function AutoFishing.walkToPoint(targetPos, arriveRadius, statusLabel)
-	local _, hum, hrp = AutoMiner.getCharParts()
-	if not hum or not hrp then
+	local char, hum, hrp = AutoMiner.getCharParts()
+	if not char or not hum or not hrp then
 		return false
 	end
 	if (hrp.Position - targetPos).Magnitude <= arriveRadius then
@@ -3199,8 +3267,8 @@ function AutoFishing.stepLoop()
 		return
 	end
 
-	local _, hum, hrp = AutoMiner.getCharParts()
-	if not hum or not hrp then
+	local char, hum, hrp = AutoMiner.getCharParts()
+	if not char or not hum or not hrp then
 		AutoFishing.setMouseHeld(false)
 		AutoFishing.setStatus("รอตัวละครเกิด...")
 		task.wait(0.5)
@@ -3800,7 +3868,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v9.0 (หน้า 2)",
+	Text = "เมนูเสริม v9.1 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
