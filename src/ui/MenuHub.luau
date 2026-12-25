@@ -104,7 +104,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Position = UDim2.fromOffset(14, 0),
 		Size = UDim2.new(1, -54, 1, 0),
 		FontFace = ThaiUI.Font.Title,
-		Text = "เมนูเสริม v7.8 (หน้า 2)",
+		Text = "เมนูเสริม v7.9 (หน้า 2)",
 		TextSize = 18,
 		TextColor3 = Color.GoldBright,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -165,18 +165,113 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 
 	local tabRoot = make("Frame", {
 		Position = UDim2.fromOffset(0, 88),
-		Size = UDim2.new(1, 0, 1, -112),
+		Size = UDim2.new(1, 0, 1, -142),
 		BackgroundTransparency = 1,
 		ZIndex = 3,
 	}, panel)
+
+	-- Compact AFK Performance Saver bar (for multi-instance mining / low GPU)
+	local perfBar = make("Frame", {
+		Name = "PerfBar",
+		Position = UDim2.new(0, 14, 1, -52),
+		Size = UDim2.new(1, -28, 0, 26),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+	}, panel)
+	make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 4),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, perfBar)
+
+	local curFpsCap = 60
+	local render3dOn = true
+	local lowFxApplied = false
+
+	local function applyFpsCap(n: number)
+		curFpsCap = n
+		pcall(function()
+			local fn = (getfenv() :: any).setfpscap
+			if type(fn) == "function" then
+				fn(n)
+			end
+		end)
+	end
+
+	local function applyLowFx()
+		lowFxApplied = true
+		pcall(function()
+			game:GetService("Lighting").GlobalShadows = false
+		end)
+		pcall(function()
+			(settings() :: any).Rendering.QualityLevel = Enum.QualityLevel.Level01
+		end)
+		for _, inst in ipairs(workspace:GetDescendants()) do
+			if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") then
+				(inst :: any).Enabled = false
+			end
+		end
+	end
+
+	local fpsBtn = make("TextButton", {
+		LayoutOrder = 1,
+		Size = UDim2.new(0.34, -3, 1, 0),
+		BackgroundColor3 = Color.Wood,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "⚡ FPS: 60",
+		TextSize = 10,
+		TextColor3 = Color.GoldPale,
+		ZIndex = 4,
+	}, perfBar)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, fpsBtn)
+	ThaiUI.stroke(fpsBtn, Color.WoodLine, 1, 0.35)
+
+	local renderBtn = make("TextButton", {
+		LayoutOrder = 2,
+		Size = UDim2.new(0.33, -3, 1, 0),
+		BackgroundColor3 = Color.Jade,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "3D: เปิด (F7)",
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+		ZIndex = 4,
+	}, perfBar)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, renderBtn)
+
+	local fxBtn = make("TextButton", {
+		LayoutOrder = 3,
+		Size = UDim2.new(0.33, -2, 1, 0),
+		BackgroundColor3 = Color.WoodLight,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "ลดเอฟเฟกต์",
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+		ZIndex = 4,
+	}, perfBar)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, fxBtn)
+
+	local function toggle3DRender()
+		render3dOn = not render3dOn
+		pcall(function()
+			game:GetService("RunService"):Set3dRenderingEnabled(render3dOn)
+		end)
+		renderBtn.BackgroundColor3 = render3dOn and Color.Jade or Color.Oxblood
+		renderBtn.Text = if render3dOn then "3D: เปิด (F7)" else "3D: ปิด (F7)"
+	end
 
 	make("TextLabel", {
 		Position = UDim2.new(0, 0, 1, -22),
 		Size = UDim2.new(1, 0, 0, 18),
 		BackgroundTransparency = 1,
 		FontFace = ThaiUI.Font.Body,
-		Text = "เปิดจากเมนู ☰ → หน้าถัดไป หรือกด F6",
-		TextSize = 11,
+		Text = "เปิดจากเมนู ☰ → หน้าถัดไป · F6 เปิด/ปิดเมนู · F7 เปิด/ปิดภาพ 3D",
+		TextSize = 10,
 		TextColor3 = Color.IvoryDim,
 		ZIndex = 3,
 	}, panel)
@@ -334,6 +429,33 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 			end
 		end))
 	end
+
+	table.insert(self.connections, fpsBtn.Activated:Connect(function()
+		local nextCap = if curFpsCap == 60 then 30 elseif curFpsCap == 30 then 15 else 60
+		applyFpsCap(nextCap)
+		fpsBtn.Text = "⚡ FPS: " .. tostring(nextCap)
+		fpsBtn.BackgroundColor3 = if nextCap == 60 then Color.Wood elseif nextCap == 30 then Color.Indigo else Color.GoldDim
+	end))
+	table.insert(self.connections, renderBtn.Activated:Connect(toggle3DRender))
+	table.insert(self.connections, fxBtn.Activated:Connect(function()
+		applyLowFx()
+		fxBtn.BackgroundColor3 = Color.Jade
+		fxBtn.Text = if lowFxApplied then "ลดเอฟเฟกต์ ✓" else "ลดเอฟเฟกต์"
+	end))
+	table.insert(self.connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if gameProcessed or UserInputService:GetFocusedTextBox() then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.F7 then
+			toggle3DRender()
+		end
+	end))
+	table.insert(self.cleanupCallbacks, function()
+		pcall(function()
+			game:GetService("RunService"):Set3dRenderingEnabled(true)
+		end)
+		applyFpsCap(60)
+	end)
 
 	table.insert(self.connections, gui.Destroying:Connect(function()
 		self:destroy()
