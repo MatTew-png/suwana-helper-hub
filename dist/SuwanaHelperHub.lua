@@ -257,7 +257,7 @@ local gui = make("ScreenGui", {
 	Name = "SuwanaHelperGui",
 	ResetOnSpawn = false,
 	IgnoreGuiInset = true,
-	DisplayOrder = 55,
+	DisplayOrder = 120,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 })
 
@@ -3381,7 +3381,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v7.7 (หน้า 2)",
+	Text = "เมนูเสริม v7.8 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -4963,7 +4963,29 @@ closePanelFn = function()
 	setPanelOpen(false)
 end
 
+local function closeMainMenu()
+	local mmBackdrop = MainMenuGui:FindFirstChild("Backdrop")
+	if mmBackdrop and mmBackdrop:IsA("GuiButton") then
+		local okFire = pcall(function()
+			local fn = firesignal
+			if type(fn) == "function" then
+				fn(mmBackdrop.Activated)
+			else
+				error("no firesignal")
+			end
+		end)
+		if not okFire then
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(12, 12, 0, true, game, 1)
+				task.wait(0.03)
+				VirtualInputManager:SendMouseButtonEvent(12, 12, 0, false, game, 1)
+			end)
+		end
+	end
+end
+
 table.insert(connections, menuTile.Activated:Connect(function()
+	closeMainMenu()
 	if MenuCommand then
 		MenuCommand:Fire(MENU_KEY)
 	else
@@ -4973,7 +4995,10 @@ end))
 if MenuCommand then
 	table.insert(connections, MenuCommand.Event:Connect(function(cmd)
 		if cmd == MENU_KEY then
+			closeMainMenu()
 			setPanelOpen(not panel.Visible)
+		elseif cmd == "opened:menu" and panel.Visible then
+			setPanelOpen(false)
 		end
 	end))
 end

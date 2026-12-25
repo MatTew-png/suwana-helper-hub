@@ -60,7 +60,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Name = "SuwanaHelperGui",
 		ResetOnSpawn = false,
 		IgnoreGuiInset = true,
-		DisplayOrder = 55,
+		DisplayOrder = 120,
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 	})
 
@@ -104,7 +104,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Position = UDim2.fromOffset(14, 0),
 		Size = UDim2.new(1, -54, 1, 0),
 		FontFace = ThaiUI.Font.Title,
-		Text = "เมนูเสริม v7.7 (หน้า 2)",
+		Text = "เมนูเสริม v7.8 (หน้า 2)",
 		TextSize = 18,
 		TextColor3 = Color.GoldBright,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -275,7 +275,30 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		TweenService:Create(tileHoverScale, hoverTweenInfo, { Scale = 1 }):Play()
 	end))
 
+	local function closeMainMenu()
+		local mmBackdrop = MainMenuGui:FindFirstChild("Backdrop")
+		if mmBackdrop and mmBackdrop:IsA("GuiButton") then
+			local okFire = pcall(function()
+				local fn = (getfenv() :: any).firesignal
+				if type(fn) == "function" then
+					fn(mmBackdrop.Activated)
+				else
+					error("no firesignal")
+				end
+			end)
+			if not okFire then
+				pcall(function()
+					local vim = game:GetService("VirtualInputManager")
+					vim:SendMouseButtonEvent(12, 12, 0, true, game, 1)
+					task.wait(0.03)
+					vim:SendMouseButtonEvent(12, 12, 0, false, game, 1)
+				end)
+			end
+		end
+	end
+
 	table.insert(self.connections, menuTile.Activated:Connect(function()
+		closeMainMenu()
 		if MenuCommand then
 			MenuCommand:Fire(menuKey)
 		else
@@ -286,7 +309,10 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 	if MenuCommand then
 		table.insert(self.connections, MenuCommand.Event:Connect(function(cmd)
 			if cmd == menuKey then
+				closeMainMenu()
 				self:setOpen(not self.panel.Visible)
+			elseif cmd == "opened:menu" and self.panel.Visible then
+				self:setOpen(false)
 			end
 		end))
 	end
