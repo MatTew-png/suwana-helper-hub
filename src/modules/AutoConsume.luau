@@ -201,8 +201,9 @@ function AutoConsume:findBagItemSlot(priorityIds: { string }): (number?, string?
 	if not self.hasBagSynced then
 		return nil, nil
 	end
+	local scanMax = self.bagHb0 + 5
 	for _, wantId in ipairs(priorityIds) do
-		for i = 1, self.bagHb0 do
+		for i = 1, scanMax do
 			local item = self.bagItems[i]
 			if type(item) == "table" then
 				local id = item.id or item.key
@@ -224,12 +225,13 @@ function AutoConsume:countBagItems(ids: { string }): number
 		want[id] = true
 	end
 	local total = 0
-	for i = 1, self.bagHb0 do
+	local scanMax = self.bagHb0 + 5
+	for i = 1, scanMax do
 		local item = self.bagItems[i]
 		if type(item) == "table" then
 			local id = item.id or item.key
 			if type(id) == "string" and want[id] then
-				total += tonumber(item.qty or item.count or item.n) or 1
+				total += tonumber(item.q or item.qty or item.count or item.n) or 1
 			end
 		end
 	end
@@ -308,11 +310,19 @@ function AutoConsume:tryUseWeatherFood(): boolean
 	end
 
 	self.busyUntil = now + self.config.WEATHER_FOOD_COOLDOWN
-	self.bagAction:FireServer("use", slotIdx, itemId)
+	local locLabel: string
+	if slotIdx > self.bagHb0 then
+		local hotSlot = slotIdx - self.bagHb0
+		self.bagAction:FireServer("hot", hotSlot)
+		locLabel = "แถบด่วน " .. tostring(hotSlot)
+	else
+		self.bagAction:FireServer("use", slotIdx, itemId)
+		locLabel = "ช่องกระเป๋า " .. tostring(slotIdx)
+	end
 	local itemName = ITEM_LABELS[itemId] or itemId
 	self:sendNotify(
 		"ออโต้" .. label,
-		string.format("อุณหภูมิ %d → กิน%s (ช่องกระเป๋า %d)", math.floor(temp + 0.5), itemName, slotIdx)
+		string.format("อุณหภูมิ %d → กิน%s (%s)", math.floor(temp + 0.5), itemName, locLabel)
 	)
 	return true
 end

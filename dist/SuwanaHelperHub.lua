@@ -338,8 +338,9 @@ function AutoConsume.findBagItemSlot(priorityIds)
 	if not AutoConsume.hasBagSynced then
 		return nil, nil
 	end
+	local scanMax = AutoConsume.bagHb0 + 5
 	for _, wantId in ipairs(priorityIds) do
-		for i = 1, AutoConsume.bagHb0 do
+		for i = 1, scanMax do
 			local item = AutoConsume.bagItems[i]
 			if type(item) == "table" then
 				local id = item.id or item.key
@@ -361,12 +362,13 @@ function AutoConsume.countBagItems(ids)
 		want[id] = true
 	end
 	local total = 0
-	for i = 1, AutoConsume.bagHb0 do
+	local scanMax = AutoConsume.bagHb0 + 5
+	for i = 1, scanMax do
 		local item = AutoConsume.bagItems[i]
 		if type(item) == "table" then
 			local id = item.id or item.key
 			if type(id) == "string" and want[id] then
-				total += tonumber(item.qty or item.count or item.n) or 1
+				total += tonumber(item.q or item.qty or item.count or item.n) or 1
 			end
 		end
 	end
@@ -437,11 +439,19 @@ function AutoConsume.tryUseWeatherFood()
 	end
 
 	AutoConsume.busyUntil = now + AUTO_CFG.WEATHER_FOOD_COOLDOWN
-	BagAction:FireServer("use", slotIdx, itemId)
+	local locLabel
+	if slotIdx > AutoConsume.bagHb0 then
+		local hotSlot = slotIdx - AutoConsume.bagHb0
+		BagAction:FireServer("hot", hotSlot)
+		locLabel = "แถบด่วน " .. tostring(hotSlot)
+	else
+		BagAction:FireServer("use", slotIdx, itemId)
+		locLabel = "ช่องกระเป๋า " .. tostring(slotIdx)
+	end
 	local itemName = WEATHER_ITEM_LABELS[itemId] or itemId
 	sendNotify(
 		"ออโต้" .. label,
-		string.format("อุณหภูมิ %d → กิน%s (ช่องกระเป๋า %d)", math.floor(temp + 0.5), itemName, slotIdx)
+		string.format("อุณหภูมิ %d → กิน%s (%s)", math.floor(temp + 0.5), itemName, locLabel)
 	)
 	return true
 end
@@ -2501,7 +2511,7 @@ function AutoFishing.countOwnedItem(itemId, wearSlot)
 		if type(item) == "table" then
 			local id = item.id or item.key
 			if id == itemId then
-				total += tonumber(item.qty or item.count or item.n) or 1
+				total += tonumber(item.q or item.qty or item.count or item.n) or 1
 			end
 		end
 	end
@@ -3390,7 +3400,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v7.9 (หน้า 2)",
+	Text = "เมนูเสริม v8.0 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,

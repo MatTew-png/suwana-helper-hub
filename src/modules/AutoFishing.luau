@@ -994,7 +994,7 @@ function AutoFishing:countOwnedItem(itemId: string, wearSlot: string?): number
 		if type(item) == "table" then
 			local id = item.id or item.key
 			if id == itemId then
-				total += tonumber(item.qty or item.count or item.n) or 1
+				total += tonumber(item.q or item.qty or item.count or item.n) or 1
 			end
 		end
 	end
