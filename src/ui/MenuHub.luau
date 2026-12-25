@@ -80,7 +80,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Name = "MainPanel",
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(420, 505),
+		Size = UDim2.fromOffset(420, 540),
 		BackgroundColor3 = Color.WoodDeep,
 		BorderSizePixel = 0,
 		Visible = false,
@@ -104,7 +104,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Position = UDim2.fromOffset(14, 0),
 		Size = UDim2.new(1, -54, 1, 0),
 		FontFace = ThaiUI.Font.Title,
-		Text = "เมนูเสริม v7.6 (หน้า 2)",
+		Text = "เมนูเสริม v7.7 (หน้า 2)",
 		TextSize = 18,
 		TextColor3 = Color.GoldBright,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -431,10 +431,16 @@ function MenuHub:addTab(id: string, title: string, isEnabledProvider: (() -> boo
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, btn)
 	local st = self.thaiUI.stroke(btn, Color.Gold, 1, 1)
 
-	local page = make("Frame", {
+	local page = make("ScrollingFrame", {
 		Name = "Page_" .. id,
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 3,
+		ScrollBarImageColor3 = Color.Gold,
 		Visible = false,
 		ZIndex = 3,
 	}, self.tabRoot)

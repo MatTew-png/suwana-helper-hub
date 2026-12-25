@@ -464,7 +464,7 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		make("UICorner", { CornerRadius = UDim.new(0, 8) }, card)
 		ThaiUI.stroke(card, Color.WoodLine, 1, 0.25)
 
-		make("TextLabel", {
+		local titleLbl = make("TextLabel", {
 			BackgroundTransparency = 1,
 			Position = UDim2.fromOffset(9, 6),
 			Size = UDim2.new(1, -18, 0, 16),
@@ -501,7 +501,7 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		}, track)
 		make("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
 
-		return { valueLabel = val, fill = fill }
+		return { titleLabel = titleLbl, valueLabel = val, fill = fill }
 	end
 
 	local hungerCard = makeStatCard(1, "ข้าว (ช่อง 1)", Color.Ember)
@@ -607,7 +607,7 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 	)
 
 	local testRow = make("Frame", {
-		LayoutOrder = 9,
+		LayoutOrder = 10,
 		Size = UDim2.new(1, 0, 0, 30),
 		BackgroundTransparency = 1,
 	}, page)
@@ -643,13 +643,101 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, testWaterBtn)
 	ThaiUI.stroke(testWaterBtn, Color.IndigoBright, 1, 0.3)
 
+	local slotRow = make("Frame", {
+		LayoutOrder = 9,
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundTransparency = 1,
+	}, page)
+	make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, slotRow)
+
+	local function makeSlotPicker(order: number, labelText: string, getSlot: () -> number, setSlot: (number) -> (), statKey: string)
+		local box = make("Frame", {
+			LayoutOrder = order,
+			Size = UDim2.new(0.5, -3, 1, 0),
+			BackgroundColor3 = Color.Wood,
+			BorderSizePixel = 0,
+		}, slotRow)
+		make("UICorner", { CornerRadius = UDim.new(0, 6) }, box)
+		ThaiUI.stroke(box, Color.WoodLine, 1, 0.35)
+
+		make("TextLabel", {
+			BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(8, 0),
+			Size = UDim2.new(1, -82, 1, 0),
+			FontFace = ThaiUI.Font.Body,
+			Text = labelText,
+			TextSize = 11,
+			TextColor3 = Color.Ivory,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, box)
+
+		local minus = make("TextButton", {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -54, 0.5, 0),
+			Size = UDim2.fromOffset(22, 22),
+			BackgroundColor3 = Color.WoodLight,
+			BorderSizePixel = 0,
+			FontFace = ThaiUI.Font.BodyBold,
+			Text = "-",
+			TextSize = 13,
+			TextColor3 = Color.GoldPale,
+		}, box)
+		make("UICorner", { CornerRadius = UDim.new(0, 5) }, minus)
+
+		local valLbl = make("TextLabel", {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -28, 0.5, 0),
+			Size = UDim2.fromOffset(24, 22),
+			BackgroundTransparency = 1,
+			FontFace = ThaiUI.Font.Number,
+			Text = tostring(getSlot()),
+			TextSize = 12,
+			TextColor3 = Color.GoldBright,
+		}, box)
+
+		local plus = make("TextButton", {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -4, 0.5, 0),
+			Size = UDim2.fromOffset(22, 22),
+			BackgroundColor3 = Color.WoodLight,
+			BorderSizePixel = 0,
+			FontFace = ThaiUI.Font.BodyBold,
+			Text = "+",
+			TextSize = 13,
+			TextColor3 = Color.GoldPale,
+		}, box)
+		make("UICorner", { CornerRadius = UDim.new(0, 5) }, plus)
+
+		local function step(delta: number)
+			local nxt = math.clamp(getSlot() + delta, 1, 5)
+			setSlot(nxt)
+			local st = (self.statState :: any)[statKey]
+			if st then
+				st.failedAttempts = 0
+				st.lastAttemptPct = nil
+				st.backoffUntil = 0
+			end
+			onStateChanged()
+		end
+		table.insert(self.connections, minus.Activated:Connect(function() step(-1) end))
+		table.insert(self.connections, plus.Activated:Connect(function() step(1) end))
+		return valLbl
+	end
+
+	local foodSlotValLbl = makeSlotPicker(1, "ช่องข้าว", function() return self.config.FOOD_SLOT end, function(v) self.config.FOOD_SLOT = v end, "Hunger")
+	local waterSlotValLbl = makeSlotPicker(2, "ช่องน้ำ", function() return self.config.WATER_SLOT end, function(v) self.config.WATER_SLOT = v end, "Thirst")
+
 	make("TextLabel", {
-		LayoutOrder = 10,
-		Size = UDim2.new(1, 0, 0, 28),
+		LayoutOrder = 11,
+		Size = UDim2.new(1, 0, 0, 26),
 		BackgroundTransparency = 1,
 		TextWrapped = true,
 		FontFace = ThaiUI.Font.Body,
-		Text = "ข้าวช่อง 1 น้ำช่อง 2 · น้ำแข็งไส/น้ำขิง/หมวกสาน/ผ้าห่มไว้ในกระเป๋าได้เลย",
+		Text = "ปรับช่องข้าว/น้ำด้านบนได้ (1–5) · น้ำแข็งไส/น้ำขิง/หมวก/ผ้าไว้ในกระเป๋าได้เลย",
 		TextSize = 10,
 		TextColor3 = Color.IvoryDim,
 	}, page)
@@ -698,6 +786,13 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		local blkTag = if self:isWearing("body", "blanket") then "✓" else "✗"
 		local coolCnt = self:countBagItems(COOLER_ITEMS)
 		local warmCnt = self:countBagItems(WARMER_ITEMS)
+
+		hungerCard.titleLabel.Text = string.format("ข้าว (ช่อง %d)", self.config.FOOD_SLOT)
+		thirstCard.titleLabel.Text = string.format("น้ำ (ช่อง %d)", self.config.WATER_SLOT)
+		foodSlotValLbl.Text = tostring(self.config.FOOD_SLOT)
+		waterSlotValLbl.Text = tostring(self.config.WATER_SLOT)
+		testFoodBtn.Text = string.format("ลองกิน (ช่อง %d)", self.config.FOOD_SLOT)
+		testWaterBtn.Text = string.format("ลองดื่ม (ช่อง %d)", self.config.WATER_SLOT)
 
 		hungerCard.valueLabel.Text = math.floor(h + 0.5) .. "%"
 		hungerCard.fill.Size = UDim2.fromScale(h / 100, 1)
