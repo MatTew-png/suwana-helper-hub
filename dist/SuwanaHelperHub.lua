@@ -176,6 +176,26 @@ local MINER_CFG = {
 	STUCK_MIN_MOVE = 1.15,
 	BLACKLIST_SEC = 30,
 	JUMP_COOLDOWN = 1.6,
+	AVOID_OTHER_PLAYERS = true,
+	AVOID_PREDATORS = true,
+	ROADMAP_ENABLED = false,
+	RETURN_MODE = "carriage",
+}
+
+local CLAIM_FILE = "suwana_ore_claims.json"
+local CLAIM_TTL = 18
+local OTHER_PLAYER_RADIUS = 12
+local PREDATOR_RADIUS = 45
+local PREDATOR_FOLDERS = { "Crocodiles", "ForestTigers", "Snakes" }
+local NEVER_SELL_ORES = { ore_leklai = true, ore_nagagem = true }
+local FORGE_TARGETS = {
+	{ level = 1, coins = 2000, mats = { ore_chad = 20 } },
+	{ level = 2, coins = 5000, mats = { ore_chad = 30, ore_ruby = 5 } },
+	{ level = 3, coins = 12000, mats = { ore_ruby = 10, ore_sapphire = 5 } },
+}
+local SELLABLE_ORES = {
+	"ore_copper", "ore_iron", "ore_gold", "ore_diamond", "ore_emerald",
+	"ore_chad", "ore_ruby", "ore_sapphire",
 }
 
 local CULT_CFG = {
@@ -204,7 +224,7 @@ local FISH_CFG = {
 local RESTOCK_PLAN = {
 	{ id = "straw_hat", label = "หมวกสาน", price = 150, minQty = 1, targetQty = 1, wearSlot = "head" },
 	{ id = "blanket", label = "ผ้าห่ม", price = 250, minQty = 1, targetQty = 1, wearSlot = "body" },
-	{ id = "rice", label = "ข้าวสวย", price = 10, minQty = 5, targetQty = 20, wearSlot = nil },
+	{ id = "sticky", label = "ข้าวเหนียวมะม่วง", price = 25, minQty = 5, targetQty = 20, wearSlot = nil },
 	{ id = "water", label = "น้ำดื่ม", price = 8, minQty = 5, targetQty = 20, wearSlot = nil },
 	{ id = "shaved_ice", label = "น้ำแข็งไส", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
 	{ id = "ginger_tea", label = "น้ำขิงร้อน", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
@@ -860,12 +880,17 @@ end
 -- =========================================================
 -- [MODULE 4] AutoMiner — ออโต้ขุดผาแดง/ถ้ำหลัก (Smart Path กันติด)
 -- =========================================================
+local AutoFishing = nil
 local AutoMiner = {}
 AutoMiner.trackedNodes = {}
 AutoMiner.blacklist = {}
 AutoMiner.statusText = "ปิดอยู่"
 AutoMiner.lastSwingAt = 0
 AutoMiner.swingSeq = 0
+AutoMiner.claimedKey = nil
+AutoMiner.forgeLevel = 0
+AutoMiner.carriageOwned = false
+AutoMiner.lastRoadmapTownAt = 0
 AutoMiner.lastJumpAt = 0
 local MINER_ANGLES = { 0, 45, 90, 135, 180, 225, 270, 315 }
 local MINER_RARITY_RANK = { common = 1, uncommon = 2, rare = 3, epic = 4 }
@@ -1079,16 +1104,129 @@ function AutoMiner.sidestepUnstuck(char, hum, hrp)
 	task.wait(0.35)
 end
 
+function AutoMiner.getNodeKey(node)
+	local _, c = AutoMiner.distToNode(node, Vector3.zero)
+	return string.format("%d_%d_%d", math.floor(c.X + 0.5), math.floor(c.Y + 0.5), math.floor(c.Z + 0.5))
+end
+
+function AutoMiner.readClaims()
+	local out = {}
+	pcall(function()
+		local rf, isf = readfile, isfile
+		if type(rf) == "function" and (type(isf) ~= "function" or isf(CLAIM_FILE)) then
+			local raw = rf(CLAIM_FILE)
+			if type(raw) == "string" and #raw > 2 then
+				local decoded = game:GetService("HttpService"):JSONDecode(raw)
+				if type(decoded) == "table" then
+					local now = os.time()
+					for k, v in pairs(decoded) do
+						if type(v) == "table" and tonumber(v.t) and tonumber(v.t) > now then
+							out[tostring(k)] = { uid = tonumber(v.uid) or 0, t = tonumber(v.t) or 0 }
+						end
+					end
+				end
+			end
+		end
+	end)
+	return out
+end
+
+function AutoMiner.writeClaims(claims)
+	pcall(function()
+		local wf = writefile
+		if type(wf) == "function" then
+			wf(CLAIM_FILE, game:GetService("HttpService"):JSONEncode(claims))
+		end
+	end)
+end
+
+function AutoMiner.claimNode(node)
+	if not MINER_CFG.AVOID_OTHER_PLAYERS then
+		return
+	end
+	local key = AutoMiner.getNodeKey(node)
+	local claims = AutoMiner.readClaims()
+	if AutoMiner.claimedKey and AutoMiner.claimedKey ~= key then
+		claims[AutoMiner.claimedKey] = nil
+	end
+	claims[key] = { uid = LocalPlayer.UserId, t = os.time() + CLAIM_TTL }
+	AutoMiner.claimedKey = key
+	AutoMiner.writeClaims(claims)
+end
+
+function AutoMiner.releaseClaim()
+	if not AutoMiner.claimedKey then
+		return
+	end
+	local claims = AutoMiner.readClaims()
+	local entry = claims[AutoMiner.claimedKey]
+	if entry and entry.uid == LocalPlayer.UserId then
+		claims[AutoMiner.claimedKey] = nil
+		AutoMiner.writeClaims(claims)
+	end
+	AutoMiner.claimedKey = nil
+end
+
+function AutoMiner.isNodeClaimedOrOccupied(node, center, claims)
+	if not MINER_CFG.AVOID_OTHER_PLAYERS then
+		return false
+	end
+	local key = AutoMiner.getNodeKey(node)
+	local c = claims[key]
+	if c and c.uid ~= LocalPlayer.UserId and c.t > os.time() then
+		return true
+	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			local pr = plr.Character:FindFirstChild("HumanoidRootPart")
+			if pr and (pr.Position - center).Magnitude <= OTHER_PLAYER_RADIUS then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function AutoMiner.isNearPredator(pos)
+	if not MINER_CFG.AVOID_PREDATORS then
+		return false
+	end
+	for _, folderName in ipairs(PREDATOR_FOLDERS) do
+		local folder = workspace:FindFirstChild(folderName)
+		if folder then
+			for _, mob in ipairs(folder:GetChildren()) do
+				local root = nil
+				if mob:IsA("BasePart") then
+					root = mob
+				elseif mob:IsA("Model") then
+					root = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart or mob:FindFirstChildWhichIsA("BasePart", true)
+				end
+				if root and (root.Position - pos).Magnitude <= PREDATOR_RADIUS then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
 function AutoMiner.findNearestCandidate(origin, pickLv, maxDist)
 	local bestNode = nil
 	local bestPriority = -1
 	local bestScore = math.huge
 	local rareFirst = (MINER_CFG.PRIORITY_MODE == "RareFirst")
+	local claims = MINER_CFG.AVOID_OTHER_PLAYERS and AutoMiner.readClaims() or {}
 	for inst in pairs(AutoMiner.trackedNodes) do
 		if AutoMiner.isNodeMineable(inst, pickLv) then
 			local dist, center = AutoMiner.distToNode(inst, origin)
 			local dy = math.abs(center.Y - origin.Y)
 			if dist <= maxDist and dy <= MINER_CFG.MAX_Y_DIFF then
+				if AutoMiner.isNodeClaimedOrOccupied(inst, center, claims) then
+					continue
+				end
+				if AutoMiner.isNearPredator(center) then
+					continue
+				end
 				local score = dist + dy * 1.5
 				if rareFirst then
 					local prio = AutoMiner.getOrePriority(inst:GetAttribute("OreId"))
@@ -1308,11 +1446,270 @@ function AutoMiner.walkToNode(node)
 	return false
 end
 
+function AutoMiner.getOwnedPickaxeMaxLevel()
+	local ownedStr = tostring(LocalPlayer:GetAttribute("PickaxeOwned") or "")
+	local best = 0
+	for lv = 1, 10 do
+		if string.find(ownedStr, "," .. lv .. ",", 1, true) then
+			best = lv
+		end
+	end
+	return best
+end
+
+function AutoMiner.reservedForgeQty(oreId)
+	if AutoMiner.forgeLevel >= 3 then
+		return 0
+	end
+	local need = 0
+	for _, stage in ipairs(FORGE_TARGETS) do
+		if stage.level > AutoMiner.forgeLevel and stage.mats[oreId] then
+			need += stage.mats[oreId]
+		end
+	end
+	return need
+end
+
+function AutoMiner.walkSimple(targetPos, arriveRadius, label)
+	AutoMiner.setStatus(label)
+	local _, hum, hrp = AutoMiner.getCharParts()
+	if not hum or not hrp then
+		return false
+	end
+	if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+		return true
+	end
+	local wps = AutoMiner.computePath(hrp.Position, targetPos)
+	if wps and #wps >= 2 then
+		for i = 2, #wps do
+			if not running or not MINER_CFG.ENABLED then
+				return false
+			end
+			_, hum, hrp = AutoMiner.getCharParts()
+			if not hum or not hrp then
+				return false
+			end
+			if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+				hum:MoveTo(hrp.Position)
+				return true
+			end
+			hum:MoveTo(wps[i].Position)
+			local t0 = os.clock()
+			while running and MINER_CFG.ENABLED and (os.clock() - t0) < 3.0 do
+				_, hum, hrp = AutoMiner.getCharParts()
+				if not hum or not hrp then
+					return false
+				end
+				if (Vector3.new(wps[i].Position.X - hrp.Position.X, 0, wps[i].Position.Z - hrp.Position.Z)).Magnitude <= 3.5 then
+					break
+				end
+				task.wait(0.1)
+			end
+		end
+	else
+		hum:MoveTo(targetPos)
+		local t0 = os.clock()
+		while running and MINER_CFG.ENABLED and (os.clock() - t0) < 6.0 do
+			_, hum, hrp = AutoMiner.getCharParts()
+			if not hum or not hrp then
+				return false
+			end
+			if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+				hum:MoveTo(hrp.Position)
+				return true
+			end
+			task.wait(0.12)
+		end
+	end
+	_, hum, hrp = AutoMiner.getCharParts()
+	return hum ~= nil and hrp ~= nil and (hrp.Position - targetPos).Magnitude <= (arriveRadius + 4)
+end
+
+function AutoMiner.rideCarriage(destId)
+	local cs = ReplicatedStorage:FindFirstChild("CarriageSystem")
+	local req = cs and cs:FindFirstChild("Remotes") and cs.Remotes:FindFirstChild("Request")
+	if not req then
+		return false
+	end
+	local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+	if not AutoMiner.carriageOwned and money >= 30000 then
+		AutoMiner.setStatus("กำลังซื้อเกวียนเดี่ยว (30,000)...")
+		local okBuy, resBuy = pcall(function()
+			return req:InvokeServer("Buy", { level = 1 })
+		end)
+		if okBuy and type(resBuy) == "table" and resBuy.ok then
+			AutoMiner.carriageOwned = true
+		end
+	end
+	AutoMiner.setStatus("เรียกเกวียนเดินทาง → " .. destId)
+	local okTr, resTr = pcall(function()
+		return req:InvokeServer("Travel", { dest = destId })
+	end)
+	if not okTr or type(resTr) ~= "table" or not resTr.ok then
+		return false
+	end
+	AutoMiner.carriageOwned = true
+	pcall(function()
+		req:InvokeServer("Depart")
+	end)
+	local goal = (destId == "mine") and Vector3.new(-5244, 20, -3810) or Vector3.new(-96, 20, -125)
+	local t0 = os.clock()
+	while running and MINER_CFG.ENABLED and (os.clock() - t0) < 260 do
+		local _, _, hrp = AutoMiner.getCharParts()
+		if hrp and (Vector3.new(hrp.Position.X - goal.X, 0, hrp.Position.Z - goal.Z)).Magnitude <= 350 then
+			AutoMiner.setStatus("ถึงสถานีเกวียนแล้ว!")
+			return true
+		end
+		task.wait(1.0)
+	end
+	return false
+end
+
+function AutoMiner.runRoadmapTownCycle()
+	local now = os.clock()
+	if (now - AutoMiner.lastRoadmapTownAt) < 15 then
+		return
+	end
+	AutoMiner.lastRoadmapTownAt = now
+	local _, _, hrp = AutoMiner.getCharParts()
+	if not hrp then
+		return
+	end
+
+	local distFromHub = (Vector3.new(hrp.Position.X + 96, 0, hrp.Position.Z + 125)).Magnitude
+	if distFromHub > 900 then
+		if MINER_CFG.RETURN_MODE == "respawn" then
+			AutoMiner.setStatus("Respawn ⚡ กลับเมือง...")
+			local _, hum = AutoMiner.getCharParts()
+			if hum then
+				hum.Health = 0
+			end
+			task.wait(5.0)
+		else
+			AutoMiner.rideCarriage("suwanna_west")
+		end
+	end
+
+	local ibFolder = ReplicatedStorage:FindFirstChild("ItemBuyer")
+	local ibTrade = ibFolder and ibFolder:FindFirstChild("Trade")
+	if ibTrade and ShopBranches and ShopBranches.NearestRoot then
+		_, _, hrp = AutoMiner.getCharParts()
+		local npc = workspace:FindFirstChild("คนรับขายของ")
+		local npcRoot = ShopBranches.NearestRoot("ItemBuyer", npc and npc:FindFirstChild("HumanoidRootPart"), hrp and hrp.Position or Vector3.zero)
+		if npcRoot and hrp and AutoMiner.walkSimple(npcRoot.Position, 8, "เดินขายแร่ (เว้นเหล็กไหล+แก้วมณี)...") then
+			for _, oreId in ipairs(SELLABLE_ORES) do
+				if not NEVER_SELL_ORES[oreId] then
+					local owned = AutoFishing.countOwnedItem(oreId, nil)
+					local keep = AutoMiner.reservedForgeQty(oreId)
+					local sellQty = owned - keep
+					if sellQty > 0 then
+						pcall(function()
+							ibTrade:InvokeServer("Sell", oreId, sellQty)
+						end)
+						task.wait(0.2)
+					end
+				end
+			end
+		end
+	end
+
+	local grFolder = ReplicatedStorage:FindFirstChild("GrocerySalesman")
+	local grBuy = grFolder and grFolder:FindFirstChild("Buy")
+	local grPick = grFolder and grFolder:FindFirstChild("BuyPickaxe")
+	local grBag = grFolder and grFolder:FindFirstChild("BuyBag")
+	if grFolder and ShopBranches and ShopBranches.NearestRoot then
+		_, _, hrp = AutoMiner.getCharParts()
+		local fallbackShop = workspace:FindFirstChild("ThaiGroceryShop_1800")
+		local fallbackNpc = fallbackShop and fallbackShop:FindFirstChild("พ่อค้าร้านชำ")
+		local grRoot = ShopBranches.NearestRoot("Grocery", fallbackNpc and fallbackNpc:FindFirstChild("HumanoidRootPart"), hrp and hrp.Position or Vector3.zero)
+		if grRoot and hrp and AutoMiner.walkSimple(grRoot.Position, 9, "แวะร้านชำ: อัปเกรด + เติมเสบียง...") then
+			if grBuy then
+				for _, plan in ipairs(RESTOCK_PLAN) do
+					local owned = AutoFishing.countOwnedItem(plan.id, plan.wearSlot)
+					local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+					if owned < plan.minQty and money >= plan.price then
+						local qty = math.min(plan.targetQty - owned, math.floor(money / plan.price))
+						if qty >= 1 then
+							pcall(function()
+								grBuy:InvokeServer(plan.id, qty)
+							end)
+							task.wait(0.2)
+						end
+					end
+				end
+			end
+			local maxPick = AutoMiner.getOwnedPickaxeMaxLevel()
+			if grPick and maxPick < 10 then
+				local nxt = PickaxeConfig.Get(maxPick + 1)
+				local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+				if nxt and money >= (tonumber(nxt.price) or math.huge) then
+					AutoMiner.setStatus(string.format("ซื้ออีเต้อ Lv.%d (%s)...", maxPick + 1, tostring(nxt.nameTh or "")))
+					pcall(function()
+						grPick:InvokeServer(maxPick + 1)
+					end)
+					task.wait(0.3)
+				end
+			end
+			local bagLv = tonumber(LocalPlayer:GetAttribute("BagLevel")) or 0
+			if grBag and bagLv < (BagConfig.MaxLevel or 5) then
+				local nxtBag = BagConfig.Get(bagLv + 1)
+				local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+				if nxtBag and money >= (tonumber(nxtBag.price) or math.huge) then
+					AutoMiner.setStatus(string.format("อัปกระเป๋า Lv.%d...", bagLv + 1))
+					pcall(function()
+						grBag:InvokeServer(bagLv + 1)
+					end)
+					task.wait(0.3)
+				end
+			end
+		end
+	end
+
+	if AutoMiner.getOwnedPickaxeMaxLevel() >= 10 and AutoMiner.forgeLevel < 3 then
+		local pfFolder = ReplicatedStorage:FindFirstChild("PickaxeForge")
+		local pfUp = pfFolder and pfFolder:FindFirstChild("Upgrade")
+		local target = FORGE_TARGETS[AutoMiner.forgeLevel + 1]
+		if pfUp and target then
+			local canForge = (tonumber(LocalPlayer:GetAttribute("Money")) or 0) >= target.coins
+			for oid, needQty in pairs(target.mats) do
+				if AutoFishing.countOwnedItem(oid, nil) < needQty then
+					canForge = false
+				end
+			end
+			if canForge then
+				AutoMiner.setStatus(string.format("ตีบวกอีเต้อ Lv.10 +%d...", target.level))
+				local okUp, resOk = pcall(function()
+					return pfUp:InvokeServer(target.level)
+				end)
+				if okUp and resOk == true then
+					AutoMiner.forgeLevel = target.level
+				end
+			end
+		end
+	end
+
+	local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+	if AutoMiner.carriageOwned or money >= 30000 then
+		MINER_CFG.REGION_FILTER = "RedCliff"
+		AutoMiner.rideCarriage("mine")
+	else
+		MINER_CFG.REGION_FILTER = "Cave"
+	end
+end
+
 function AutoMiner.stepLoop()
 	if not MINER_CFG.ENABLED then
+		AutoMiner.releaseClaim()
 		AutoMiner.setStatus("ปิดอยู่")
 		task.wait(0.35)
 		return
+	end
+	if MINER_CFG.ROADMAP_ENABLED and AutoFishing.hasBagSynced then
+		if AutoFishing.bagOverflow > 0 or AutoFishing.bagUsed >= math.max(1, AutoFishing.bagCap) then
+			AutoMiner.releaseClaim()
+			AutoMiner.runRoadmapTownCycle()
+			return
+		end
 	end
 	local _, hum, hrp = AutoMiner.getCharParts()
 	if not hum or not hrp then
@@ -1343,6 +1740,7 @@ function AutoMiner.stepLoop()
 		task.wait(0.6)
 		return
 	end
+	AutoMiner.claimNode(target)
 	if AutoMiner.distToNode(target, hrp.Position) <= AutoMiner.getSwingReach() then
 		AutoMiner.mineNodeInReach(target)
 	else
@@ -1351,6 +1749,7 @@ function AutoMiner.stepLoop()
 			AutoMiner.mineNodeInReach(target)
 		end
 	end
+	AutoMiner.releaseClaim()
 end
 
 -- =========================================================
@@ -1668,7 +2067,7 @@ end
 -- =========================================================
 -- [MODULE 6] AutoFishing v7.2 — Clean Client Protocol + สมการจริง FishingClient + ขายทันที
 -- =========================================================
-local AutoFishing = {}
+AutoFishing = {}
 AutoFishing.bridge = FishingAnimator.Bridge
 AutoFishing.fishingSpot = nil
 AutoFishing.fishingAimDir = nil
@@ -3319,6 +3718,7 @@ local function stopAll()
 	OreESP.clearAll()
 	HorseStamina.clearAll()
 	SpecialRadar.clearAll()
+	AutoMiner.releaseClaim()
 	pcall(function()
 		RunService:Set3dRenderingEnabled(true)
 	end)
@@ -3400,7 +3800,7 @@ make("TextLabel", {
 	Position = UDim2.fromOffset(14, 0),
 	Size = UDim2.new(1, -54, 1, 0),
 	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v8.0 (หน้า 2)",
+	Text = "เมนูเสริม v9.0 (หน้า 2)",
 	TextSize = 18,
 	TextColor3 = Color.GoldBright,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -4385,14 +4785,47 @@ local clearMinerBlBtn = make("TextButton", {
 }, minerPage)
 make("UICorner", { CornerRadius = UDim.new(0, 6) }, clearMinerBlBtn)
 
-make("TextLabel", {
+local minerRoadRow = make("Frame", {
 	LayoutOrder = 7,
-	Size = UDim2.new(1, 0, 0, 36),
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundTransparency = 1,
+}, minerPage)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, minerRoadRow)
+
+local minerRoadmapBtn = make("TextButton", {
+	LayoutOrder = 1,
+	Size = UDim2.new(0.56, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, minerRoadRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, minerRoadmapBtn)
+
+local minerRetModeBtn = make("TextButton", {
+	LayoutOrder = 2,
+	Size = UDim2.new(0.44, -3, 1, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, minerRoadRow)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, minerRetModeBtn)
+
+make("TextLabel", {
+	LayoutOrder = 8,
+	Size = UDim2.new(1, 0, 0, 40),
 	BackgroundTransparency = 1,
 	TextWrapped = true,
 	FontFace = ThaiUI.Font.Body,
-	Text = "คัดแร่ตามเลเวลอีเต้ออัตโนมัติ + เดินราบไม่กระโดดมั่ว\nถ้าติดหินจะเบี่ยงออกและข้ามก้อนนั้น 30 วิ",
-	TextSize = 11,
+	Text = "กันแย่งแร่ 3 จอ + หลบจระเข้/เสือ/งู เปิดอยู่ตลอด\nRoadmap: เกวียน 30k→ผาแดง · ไม่ขายเหล็กไหล/แก้วมณี · เป้า Lv.10+3",
+	TextSize = 10,
 	TextColor3 = Color.IvoryDim,
 }, minerPage)
 
@@ -4996,6 +5429,10 @@ refreshUI = function()
 		b.BackgroundColor3 = active and Color.GoldDim or Color.Wood
 		b.TextColor3 = active and Color.Ivory or Color.IvoryDim
 	end
+	minerRoadmapBtn.BackgroundColor3 = MINER_CFG.ROADMAP_ENABLED and Color.Jade or Color.WoodLight
+	minerRoadmapBtn.Text = MINER_CFG.ROADMAP_ENABLED and "🚀 Roadmap Lv.10+3: เปิด" or "🚀 Roadmap Lv.10+3: ปิด"
+	minerRetModeBtn.BackgroundColor3 = (MINER_CFG.RETURN_MODE == "respawn") and Color.Oxblood or Color.Indigo
+	minerRetModeBtn.Text = (MINER_CFG.RETURN_MODE == "respawn") and "กลับเมือง: Respawn ⚡" or "กลับเมือง: เกวียน"
 
 	local fat = math.floor((AutoCultivation.state and AutoCultivation.state.fatigue) or 0)
 	local inj = math.floor((AutoCultivation.state and AutoCultivation.state.injury) or 0)
@@ -5285,6 +5722,14 @@ end
 table.insert(connections, clearMinerBlBtn.Activated:Connect(function()
 	table.clear(AutoMiner.blacklist)
 	AutoMiner.setStatus("รีเซ็ตรายการข้ามแล้ว")
+end))
+table.insert(connections, minerRoadmapBtn.Activated:Connect(function()
+	MINER_CFG.ROADMAP_ENABLED = not MINER_CFG.ROADMAP_ENABLED
+	refreshUI()
+end))
+table.insert(connections, minerRetModeBtn.Activated:Connect(function()
+	MINER_CFG.RETURN_MODE = (MINER_CFG.RETURN_MODE == "carriage") and "respawn" or "carriage"
+	refreshUI()
 end))
 
 -- AutoCultivation connections & listeners

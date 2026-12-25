@@ -104,7 +104,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Position = UDim2.fromOffset(14, 0),
 		Size = UDim2.new(1, -54, 1, 0),
 		FontFace = ThaiUI.Font.Title,
-		Text = "เมนูเสริม v8.0 (หน้า 2)",
+		Text = "เมนูเสริม v9.0 (หน้า 2)",
 		TextSize = 18,
 		TextColor3 = Color.GoldBright,
 		TextXAlignment = Enum.TextXAlignment.Left,

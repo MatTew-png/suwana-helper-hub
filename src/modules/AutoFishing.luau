@@ -51,7 +51,7 @@ local DEFAULT_CONFIG: Config = {
 local RESTOCK_PLAN: { { id: string, label: string, price: number, minQty: number, targetQty: number, wearSlot: string? } } = {
 	{ id = "straw_hat", label = "หมวกสาน", price = 150, minQty = 1, targetQty = 1, wearSlot = "head" },
 	{ id = "blanket", label = "ผ้าห่ม", price = 250, minQty = 1, targetQty = 1, wearSlot = "body" },
-	{ id = "rice", label = "ข้าวสวย", price = 10, minQty = 5, targetQty = 20, wearSlot = nil },
+	{ id = "sticky", label = "ข้าวเหนียวมะม่วง", price = 25, minQty = 5, targetQty = 20, wearSlot = nil },
 	{ id = "water", label = "น้ำดื่ม", price = 8, minQty = 5, targetQty = 20, wearSlot = nil },
 	{ id = "shaved_ice", label = "น้ำแข็งไส", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
 	{ id = "ginger_tea", label = "น้ำขิงร้อน", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },

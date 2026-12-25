@@ -31,6 +31,10 @@ export type Config = {
 	STUCK_MIN_MOVE: number,     -- ขยับน้อยกว่านี้ถือว่าติด
 	BLACKLIST_SEC: number,      -- พักก้อนที่เดินไม่ถึง (วินาที)
 	JUMP_COOLDOWN: number,      -- เว้นระยะกระโดดขั้นต่ำเมื่อจำเป็น
+	AVOID_OTHER_PLAYERS: boolean, -- ไม่แย่งแร่ที่มีผู้เล่นอื่น/ไอดีอื่นจองหรือยืนใกล้ (3 จอไม่ชนกัน!)
+	AVOID_PREDATORS: boolean,   -- หลบจระเข้ / เสือ / งู อัตโนมัติ (< 45 studs)
+	ROADMAP_ENABLED: boolean,   -- โหมด Speedrun Roadmap: ซื้อเกวียนไปผาแดง, ขายแร่เว้นเหล็กไหล+แก้วมณี, อัป Lv.10+3
+	RETURN_MODE: string,        -- "carriage" (ปลอดภัยไม่เสียเงิน) | "respawn" (ไวสุดสาย speedrun)
 }
 
 local DEFAULT_CONFIG: Config = {
@@ -46,6 +50,43 @@ local DEFAULT_CONFIG: Config = {
 	STUCK_MIN_MOVE = 1.15,
 	BLACKLIST_SEC = 30,
 	JUMP_COOLDOWN = 1.6,
+	AVOID_OTHER_PLAYERS = true,
+	AVOID_PREDATORS = true,
+	ROADMAP_ENABLED = false,
+	RETURN_MODE = "carriage",
+}
+
+local CLAIM_FILE = "suwana_ore_claims.json"
+local CLAIM_TTL = 18
+local OTHER_PLAYER_RADIUS = 12
+local PREDATOR_RADIUS = 45
+local PREDATOR_FOLDERS = { "Crocodiles", "ForestTigers", "Snakes" }
+
+-- Hard-protected ores: NEVER sold under any circumstance!
+local NEVER_SELL_ORES: { [string]: boolean } = {
+	ore_leklai = true,
+	ore_nagagem = true,
+}
+
+-- Forge material targets for PickaxeForge +1 -> +3 (reserved until Forge reaches +3)
+local FORGE_TARGETS = {
+	{ level = 1, coins = 2000, mats = { ore_chad = 20 } },
+	{ level = 2, coins = 5000, mats = { ore_chad = 30, ore_ruby = 5 } },
+	{ level = 3, coins = 12000, mats = { ore_ruby = 10, ore_sapphire = 5 } },
+}
+
+local MINE_RESTOCK_PLAN = {
+	{ id = "straw_hat", label = "หมวกสาน", price = 150, minQty = 1, targetQty = 1, wearSlot = "head" },
+	{ id = "blanket", label = "ผ้าห่ม", price = 250, minQty = 1, targetQty = 1, wearSlot = "body" },
+	{ id = "sticky", label = "ข้าวเหนียวมะม่วง", price = 25, minQty = 5, targetQty = 20, wearSlot = nil },
+	{ id = "water", label = "น้ำดื่ม", price = 8, minQty = 5, targetQty = 20, wearSlot = nil },
+	{ id = "shaved_ice", label = "น้ำแข็งไส", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
+	{ id = "ginger_tea", label = "น้ำขิงร้อน", price = 30, minQty = 4, targetQty = 12, wearSlot = nil },
+}
+
+local SELLABLE_ORES = {
+	"ore_copper", "ore_iron", "ore_gold", "ore_diamond", "ore_emerald",
+	"ore_chad", "ore_ruby", "ore_sapphire",
 }
 
 local RADIAL_ANGLES = { 0, 45, 90, 135, 180, 225, 270, 315 }
@@ -84,6 +125,17 @@ function AutoMiner.new(overrides: { [string]: any }?)
 		trackedNodes = {} :: { [Instance]: boolean },
 		blacklist = {} :: { [Instance]: number },
 		currentTarget = nil :: Model?,
+		claimedKey = nil :: string?,
+		bagItems = {} :: { [number]: any },
+		eqState = {} :: { [string]: any },
+		bagHb0 = 55,
+		bagUsed = 0,
+		bagCap = tonumber(LocalPlayer:GetAttribute("BagSlots")) or 20,
+		bagOverflow = 0,
+		hasBagSynced = false,
+		forgeLevel = 0,
+		carriageOwned = false,
+		lastRoadmapTownAt = 0,
 		statusText = "ปิดอยู่",
 		lastSwingAt = 0,
 		swingSeq = 0,
@@ -310,6 +362,113 @@ function AutoMiner:sidestepUnstuck(char: Model, hum: Humanoid, hrp: BasePart)
 	task.wait(0.35)
 end
 
+function AutoMiner:getNodeKey(node: Instance): string
+	local _, c = self:distToNode(node :: Model, Vector3.zero)
+	return string.format("%d_%d_%d", math.floor(c.X + 0.5), math.floor(c.Y + 0.5), math.floor(c.Z + 0.5))
+end
+
+function AutoMiner:readClaims(): { [string]: { uid: number, t: number } }
+	local out: { [string]: { uid: number, t: number } } = {}
+	pcall(function()
+		local rf = (getfenv() :: any).readfile
+		local isf = (getfenv() :: any).isfile
+		if type(rf) == "function" and (type(isf) ~= "function" or isf(CLAIM_FILE)) then
+			local raw = rf(CLAIM_FILE)
+			if type(raw) == "string" and #raw > 2 then
+				local decoded = game:GetService("HttpService"):JSONDecode(raw)
+				if type(decoded) == "table" then
+					local now = os.time()
+					for k, v in pairs(decoded) do
+						if type(v) == "table" and tonumber(v.t) and tonumber(v.t) > now then
+							out[tostring(k)] = { uid = tonumber(v.uid) or 0, t = tonumber(v.t) or 0 }
+						end
+					end
+				end
+			end
+		end
+	end)
+	return out
+end
+
+function AutoMiner:writeClaims(claims: { [string]: { uid: number, t: number } })
+	pcall(function()
+		local wf = (getfenv() :: any).writefile
+		if type(wf) == "function" then
+			wf(CLAIM_FILE, game:GetService("HttpService"):JSONEncode(claims))
+		end
+	end)
+end
+
+function AutoMiner:claimNode(node: Instance)
+	if not self.config.AVOID_OTHER_PLAYERS then
+		return
+	end
+	local key = self:getNodeKey(node)
+	local claims = self:readClaims()
+	if self.claimedKey and self.claimedKey ~= key then
+		claims[self.claimedKey] = nil
+	end
+	claims[key] = { uid = LocalPlayer.UserId, t = os.time() + CLAIM_TTL }
+	self.claimedKey = key
+	self:writeClaims(claims)
+end
+
+function AutoMiner:releaseClaim()
+	if not self.claimedKey then
+		return
+	end
+	local claims = self:readClaims()
+	local entry = claims[self.claimedKey]
+	if entry and entry.uid == LocalPlayer.UserId then
+		claims[self.claimedKey] = nil
+		self:writeClaims(claims)
+	end
+	self.claimedKey = nil
+end
+
+function AutoMiner:isNodeClaimedOrOccupied(node: Model, center: Vector3, claims: { [string]: { uid: number, t: number } }): boolean
+	if not self.config.AVOID_OTHER_PLAYERS then
+		return false
+	end
+	local key = self:getNodeKey(node)
+	local c = claims[key]
+	if c and c.uid ~= LocalPlayer.UserId and c.t > os.time() then
+		return true
+	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			local pr = plr.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+			if pr and (pr.Position - center).Magnitude <= OTHER_PLAYER_RADIUS then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function AutoMiner:isNearPredator(pos: Vector3): boolean
+	if not self.config.AVOID_PREDATORS then
+		return false
+	end
+	for _, folderName in ipairs(PREDATOR_FOLDERS) do
+		local folder = workspace:FindFirstChild(folderName)
+		if folder then
+			for _, mob in ipairs(folder:GetChildren()) do
+				local root: BasePart? = nil
+				if mob:IsA("BasePart") then
+					root = mob
+				elseif mob:IsA("Model") then
+					root = (mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart or mob:FindFirstChildWhichIsA("BasePart", true)) :: BasePart?
+				end
+				if root and (root.Position - pos).Magnitude <= PREDATOR_RADIUS then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
 function AutoMiner:getOrePriority(oreId: string?): number
 	if type(oreId) ~= "string" then
 		return 0
@@ -328,6 +487,7 @@ function AutoMiner:findNearestCandidate(origin: Vector3, pickaxeLevel: number, m
 	local bestPriority = -1
 	local bestScore = math.huge
 	local rareFirst = (self.config.PRIORITY_MODE == "RareFirst")
+	local claims = if self.config.AVOID_OTHER_PLAYERS then self:readClaims() else {}
 
 	for inst in pairs(self.trackedNodes) do
 		if self:isNodeMineable(inst, pickaxeLevel) then
@@ -335,6 +495,12 @@ function AutoMiner:findNearestCandidate(origin: Vector3, pickaxeLevel: number, m
 			local dist, center = self:distToNode(node, origin)
 			local dy = math.abs(center.Y - origin.Y)
 			if dist <= maxDist and dy <= self.config.MAX_Y_DIFF then
+				if self:isNodeClaimedOrOccupied(node, center, claims) then
+					continue
+				end
+				if self:isNearPredator(center) then
+					continue
+				end
 				local score = dist + dy * 1.5
 				if rareFirst then
 					local prio = self:getOrePriority(node:GetAttribute("OreId") :: string?)
@@ -573,11 +739,308 @@ function AutoMiner:walkToNode(node: Model): boolean
 	return false
 end
 
+function AutoMiner:countBagItem(itemId: string, wearSlot: string?): number
+	local total = 0
+	if wearSlot then
+		local eq = self.eqState[wearSlot]
+		if type(eq) == "string" and eq == itemId then
+			total += 1
+		elseif type(eq) == "table" and (eq.id or eq.key) == itemId then
+			total += 1
+		end
+	end
+	for i = 1, self.bagHb0 + 5 do
+		local item = self.bagItems[i]
+		if type(item) == "table" and (item.id or item.key) == itemId then
+			total += tonumber(item.q or item.qty or item.count or item.n) or 1
+		end
+	end
+	return total
+end
+
+function AutoMiner:getOwnedPickaxeMaxLevel(): number
+	local ownedStr = tostring(LocalPlayer:GetAttribute("PickaxeOwned") or "")
+	local best = 0
+	for lv = 1, 10 do
+		if string.find(ownedStr, "," .. lv .. ",", 1, true) then
+			best = lv
+		end
+	end
+	return best
+end
+
+function AutoMiner:reservedForgeQty(oreId: string): number
+	if self.forgeLevel >= 3 then
+		return 0
+	end
+	local need = 0
+	for _, stage in ipairs(FORGE_TARGETS) do
+		if stage.level > self.forgeLevel and stage.mats[oreId] then
+			need += stage.mats[oreId]
+		end
+	end
+	return need
+end
+
+function AutoMiner:walkSimple(targetPos: Vector3, arriveRadius: number, label: string): boolean
+	self:setStatus(label)
+	local _, hum, hrp = self:getCharacterParts()
+	if not hum or not hrp then
+		return false
+	end
+	if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+		return true
+	end
+	local wps = self:computePath(hrp.Position, targetPos)
+	if wps and #wps >= 2 then
+		for i = 2, #wps do
+			if not self.running or not self.config.ENABLED then
+				return false
+			end
+			_, hum, hrp = self:getCharacterParts()
+			if not hum or not hrp then
+				return false
+			end
+			if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+				hum:MoveTo(hrp.Position)
+				return true
+			end
+			hum:MoveTo(wps[i].Position)
+			local t0 = os.clock()
+			while self.running and self.config.ENABLED and (os.clock() - t0) < 3.0 do
+				_, hum, hrp = self:getCharacterParts()
+				if not hum or not hrp then
+					return false
+				end
+				if (Vector3.new(wps[i].Position.X - hrp.Position.X, 0, wps[i].Position.Z - hrp.Position.Z)).Magnitude <= 3.5 then
+					break
+				end
+				task.wait(0.1)
+			end
+		end
+	else
+		hum:MoveTo(targetPos)
+		local t0 = os.clock()
+		while self.running and self.config.ENABLED and (os.clock() - t0) < 6.0 do
+			_, hum, hrp = self:getCharacterParts()
+			if not hum or not hrp then
+				return false
+			end
+			if (hrp.Position - targetPos).Magnitude <= arriveRadius then
+				hum:MoveTo(hrp.Position)
+				return true
+			end
+			task.wait(0.12)
+		end
+	end
+	_, hum, hrp = self:getCharacterParts()
+	return hum ~= nil and hrp ~= nil and (hrp.Position - targetPos).Magnitude <= (arriveRadius + 4)
+end
+
+function AutoMiner:rideCarriage(destId: string): boolean
+	local cs = ReplicatedStorage:FindFirstChild("CarriageSystem")
+	local req = cs and cs:FindFirstChild("Remotes") and cs.Remotes:FindFirstChild("Request") :: RemoteFunction?
+	if not req then
+		return false
+	end
+	local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+	if not self.carriageOwned and money >= 30000 then
+		self:setStatus("กำลังซื้อเกวียนเดี่ยว (30,000)...")
+		local okBuy, resBuy = pcall(function()
+			return req:InvokeServer("Buy", { level = 1 })
+		end)
+		if okBuy and type(resBuy) == "table" and resBuy.ok then
+			self.carriageOwned = true
+		end
+	end
+	self:setStatus("เรียกเกวียนเดินทาง → " .. destId)
+	local okTr, resTr = pcall(function()
+		return req:InvokeServer("Travel", { dest = destId })
+	end)
+	if not okTr or type(resTr) ~= "table" or not resTr.ok then
+		return false
+	end
+	self.carriageOwned = true
+	pcall(function()
+		req:InvokeServer("Depart")
+	end)
+	local goal = if destId == "mine" then Vector3.new(-5244, 20, -3810) else Vector3.new(-96, 20, -125)
+	local t0 = os.clock()
+	while self.running and self.config.ENABLED and (os.clock() - t0) < 260 do
+		local _, _, hrp = self:getCharacterParts()
+		if hrp and (Vector3.new(hrp.Position.X - goal.X, 0, hrp.Position.Z - goal.Z)).Magnitude <= 350 then
+			self:setStatus("ถึงสถานีเกวียนแล้ว!")
+			return true
+		end
+		task.wait(1.0)
+	end
+	return false
+end
+
+function AutoMiner:runRoadmapTownCycle()
+	local now = os.clock()
+	if (now - self.lastRoadmapTownAt) < 15 then
+		return
+	end
+	self.lastRoadmapTownAt = now
+
+	local _, _, hrp = self:getCharacterParts()
+	if not hrp then
+		return
+	end
+
+	-- 1) If far from town (e.g. at RedCliff) return first
+	local distFromHub = (Vector3.new(hrp.Position.X + 96, 0, hrp.Position.Z + 125)).Magnitude
+	if distFromHub > 900 then
+		if self.config.RETURN_MODE == "respawn" then
+			self:setStatus("Respawn ⚡ กลับเมือง...")
+			local _, hum = self:getCharacterParts()
+			if hum then
+				hum.Health = 0
+			end
+			task.wait(5.0)
+		else
+			self:rideCarriage("suwanna_west")
+		end
+	end
+
+	local okBr, shopBranches = pcall(function()
+		return require(ReplicatedStorage:WaitForChild("ShopBranches", 5) :: ModuleScript)
+	end)
+	local br = if okBr then shopBranches else nil
+
+	-- 2) Sell surplus ores via ItemBuyer ("Sell" per oreId — NEVER SellAll! NEVER touch leklai or nagagem!)
+	local ibFolder = ReplicatedStorage:FindFirstChild("ItemBuyer")
+	local ibTrade = ibFolder and ibFolder:FindFirstChild("Trade") :: RemoteFunction?
+	if ibTrade and br then
+		_, _, hrp = self:getCharacterParts()
+		local npc = workspace:FindFirstChild("คนรับขายของ")
+		local npcRoot = br.NearestRoot("ItemBuyer", npc and npc:FindFirstChild("HumanoidRootPart"), hrp and hrp.Position or Vector3.zero)
+		if npcRoot and hrp and self:walkSimple(npcRoot.Position, 8, "เดินขายแร่ (เว้นเหล็กไหล+แก้วมณี)...") then
+			for _, oreId in ipairs(SELLABLE_ORES) do
+				if not NEVER_SELL_ORES[oreId] then
+					local owned = self:countBagItem(oreId, nil)
+					local keep = self:reservedForgeQty(oreId)
+					local sellQty = owned - keep
+					if sellQty > 0 then
+						pcall(function()
+							ibTrade:InvokeServer("Sell", oreId, sellQty)
+						end)
+						task.wait(0.2)
+					end
+				end
+			end
+		end
+	end
+
+	-- 3) Visit Grocery for Pickaxe/Bag upgrades & supplies (sticky + water + hat + blanket + temp food)
+	local grFolder = ReplicatedStorage:FindFirstChild("GrocerySalesman")
+	local grBuy = grFolder and grFolder:FindFirstChild("Buy") :: RemoteFunction?
+	local grPick = grFolder and grFolder:FindFirstChild("BuyPickaxe") :: RemoteFunction?
+	local grBag = grFolder and grFolder:FindFirstChild("BuyBag") :: RemoteFunction?
+	if grFolder and br then
+		_, _, hrp = self:getCharacterParts()
+		local fallbackShop = workspace:FindFirstChild("ThaiGroceryShop_1800")
+		local fallbackNpc = fallbackShop and fallbackShop:FindFirstChild("พ่อค้าร้านชำ")
+		local grRoot = br.NearestRoot("Grocery", fallbackNpc and fallbackNpc:FindFirstChild("HumanoidRootPart"), hrp and hrp.Position or Vector3.zero)
+		if grRoot and hrp and self:walkSimple(grRoot.Position, 9, "แวะร้านชำ: อัปเกรด + เติมเสบียง...") then
+			-- Supplies (hat, blanket, sticky, water, shaved_ice, ginger_tea)
+			if grBuy then
+				for _, plan in ipairs(MINE_RESTOCK_PLAN) do
+					local owned = self:countBagItem(plan.id, plan.wearSlot)
+					local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+					if owned < plan.minQty and money >= plan.price then
+						local qty = math.min(plan.targetQty - owned, math.floor(money / plan.price))
+						if qty >= 1 then
+							pcall(function()
+								grBuy:InvokeServer(plan.id, qty)
+							end)
+							task.wait(0.2)
+						end
+					end
+				end
+			end
+			-- Pickaxe upgrade (roadmap Lv.1 -> Lv.10)
+			local maxPick = self:getOwnedPickaxeMaxLevel()
+			if grPick and maxPick < 10 then
+				local nxt = self.pickaxeConfig.Get(maxPick + 1)
+				local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+				if nxt and money >= (tonumber(nxt.price) or math.huge) then
+					self:setStatus(string.format("ซื้ออีเต้อ Lv.%d (%s)...", maxPick + 1, tostring(nxt.nameTh or "")))
+					pcall(function()
+						grPick:InvokeServer(maxPick + 1)
+					end)
+					task.wait(0.3)
+				end
+			end
+			-- Bag upgrade (roadmap Lv.1 -> Lv.5)
+			local bagLv = tonumber(LocalPlayer:GetAttribute("BagLevel")) or 0
+			local okBg, bagCfg = pcall(function()
+				return require(ReplicatedStorage:WaitForChild("ThaiBag"):WaitForChild("BagConfig") :: ModuleScript)
+			end)
+			if grBag and okBg and bagCfg and bagLv < (bagCfg.MaxLevel or 5) then
+				local nxtBag = bagCfg.Get(bagLv + 1)
+				local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+				if nxtBag and money >= (tonumber(nxtBag.price) or math.huge) then
+					self:setStatus(string.format("อัปกระเป๋า Lv.%d...", bagLv + 1))
+					pcall(function()
+						grBag:InvokeServer(bagLv + 1)
+					end)
+					task.wait(0.3)
+				end
+			end
+		end
+	end
+
+	-- 4) If Pickaxe Lv.10 is owned, attempt PickaxeForge upgrade up to +3
+	if self:getOwnedPickaxeMaxLevel() >= 10 and self.forgeLevel < 3 then
+		local pfFolder = ReplicatedStorage:FindFirstChild("PickaxeForge")
+		local pfUp = pfFolder and pfFolder:FindFirstChild("Upgrade") :: RemoteFunction?
+		local target = FORGE_TARGETS[self.forgeLevel + 1]
+		if pfUp and target then
+			local canForge = (tonumber(LocalPlayer:GetAttribute("Money")) or 0) >= target.coins
+			for oid, needQty in pairs(target.mats) do
+				if self:countBagItem(oid, nil) < needQty then
+					canForge = false
+				end
+			end
+			if canForge then
+				self:setStatus(string.format("ตีบวกอีเต้อ Lv.10 +%d...", target.level))
+				local okUp, resOk = pcall(function()
+					return pfUp:InvokeServer(target.level)
+				end)
+				if okUp and resOk == true then
+					self.forgeLevel = target.level
+				end
+			end
+		end
+	end
+
+	-- 5) Priority travel to RedCliff by carriage once affordable or owned!
+	local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
+	if self.carriageOwned or money >= 30000 then
+		self.config.REGION_FILTER = "RedCliff"
+		self:rideCarriage("mine")
+	else
+		self.config.REGION_FILTER = "Cave"
+	end
+end
+
 function AutoMiner:stepLoop()
 	if not self.config.ENABLED then
+		self:releaseClaim()
 		self:setStatus("ปิดอยู่")
 		task.wait(0.35)
 		return
+	end
+
+	-- Roadmap cycle when bag is full or overflow > 0
+	if self.config.ROADMAP_ENABLED and self.hasBagSynced then
+		if self.bagOverflow > 0 or self.bagUsed >= math.max(1, self.bagCap) then
+			self:releaseClaim()
+			self:runRoadmapTownCycle()
+			return
+		end
 	end
 
 	local _, hum, hrp = self:getCharacterParts()
@@ -617,6 +1080,7 @@ function AutoMiner:stepLoop()
 	end
 
 	self.currentTarget = target
+	self:claimNode(target)
 	if self:distToNode(target, hrp.Position) <= self:getSwingReach() then
 		self:mineNodeInReach(target)
 	else
@@ -625,6 +1089,7 @@ function AutoMiner:stepLoop()
 			self:mineNodeInReach(target)
 		end
 	end
+	self:releaseClaim()
 	self.currentTarget = nil
 end
 
@@ -787,16 +1252,62 @@ function AutoMiner:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateCha
 	}, page)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, clearBlBtn)
 
-	make("TextLabel", {
+	local roadRow = make("Frame", {
 		LayoutOrder = 7,
-		Size = UDim2.new(1, 0, 0, 36),
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+	}, page)
+	make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, roadRow)
+
+	local roadmapBtn = make("TextButton", {
+		LayoutOrder = 1,
+		Size = UDim2.new(0.56, -3, 1, 0),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+	}, roadRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, roadmapBtn)
+
+	local retModeBtn = make("TextButton", {
+		LayoutOrder = 2,
+		Size = UDim2.new(0.44, -3, 1, 0),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+	}, roadRow)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, retModeBtn)
+
+	make("TextLabel", {
+		LayoutOrder = 8,
+		Size = UDim2.new(1, 0, 0, 40),
 		BackgroundTransparency = 1,
 		TextWrapped = true,
 		FontFace = ThaiUI.Font.Body,
-		Text = "คัดแร่ตามเลเวลอีเต้ออัตโนมัติ + เดินราบไม่กระโดดมั่ว\nถ้าติดหินจะเบี่ยงออกและข้ามก้อนนั้น 30 วิ",
-		TextSize = 11,
+		Text = "กันแย่งแร่ 3 จอ + หลบจระเข้/เสือ/งู เปิดอยู่ตลอด\nRoadmap: เกวียน 30k→ผาแดง · ไม่ขายเหล็กไหล/แก้วมณี · เป้า Lv.10+3",
+		TextSize = 10,
 		TextColor3 = Color.IvoryDim,
 	}, page)
+
+	table.insert(self.connections, roadmapBtn.Activated:Connect(function()
+		self.config.ROADMAP_ENABLED = not self.config.ROADMAP_ENABLED
+		if self.onChangeCallback then
+			self.onChangeCallback()
+		end
+	end))
+	table.insert(self.connections, retModeBtn.Activated:Connect(function()
+		self.config.RETURN_MODE = if self.config.RETURN_MODE == "carriage" then "respawn" else "carriage"
+		if self.onChangeCallback then
+			self.onChangeCallback()
+		end
+	end))
 
 	table.insert(self.connections, toggleBtn.Activated:Connect(function()
 		self:setEnabled(not self.config.ENABLED)
@@ -852,6 +1363,11 @@ function AutoMiner:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateCha
 			b.BackgroundColor3 = active and Color.GoldDim or Color.Wood
 			b.TextColor3 = active and Color.Ivory or Color.IvoryDim
 		end
+
+		roadmapBtn.BackgroundColor3 = self.config.ROADMAP_ENABLED and Color.Jade or Color.WoodLight
+		roadmapBtn.Text = if self.config.ROADMAP_ENABLED then "🚀 Roadmap Lv.10+3: เปิด" else "🚀 Roadmap Lv.10+3: ปิด"
+		retModeBtn.BackgroundColor3 = if self.config.RETURN_MODE == "respawn" then Color.Oxblood else Color.Indigo
+		retModeBtn.Text = if self.config.RETURN_MODE == "respawn" then "กลับเมือง: Respawn ⚡" else "กลับเมือง: เกวียน"
 	end
 end
 
@@ -872,6 +1388,37 @@ function AutoMiner:start()
 		self.blacklist[inst] = nil
 	end))
 
+	local thaiBag = ReplicatedStorage:FindFirstChild("ThaiBag")
+	local syncEv = thaiBag and thaiBag:FindFirstChild("Remotes") and thaiBag.Remotes:FindFirstChild("Sync")
+	if syncEv and syncEv:IsA("RemoteEvent") then
+		table.insert(self.connections, syncEv.OnClientEvent:Connect(function(data: any)
+			if type(data) ~= "table" then
+				return
+			end
+			if type(data.hb0) == "number" and data.hb0 >= 1 then
+				self.bagHb0 = math.floor(data.hb0)
+			end
+			if type(data.cap) == "number" then
+				self.bagCap = math.max(1, math.floor(data.cap))
+			end
+			self.bagOverflow = tonumber(data.overflow) or 0
+			if type(data.eq) == "table" then
+				self.eqState = data.eq
+			end
+			if type(data.bag) == "table" then
+				self.bagItems = data.bag
+				local used = 0
+				for i = 1, math.max(self.bagCap, self.bagHb0) do
+					if data.bag[i] and data.bag[i] ~= false then
+						used += 1
+					end
+				end
+				self.bagUsed = used
+				self.hasBagSynced = true
+			end
+		end))
+	end
+
 	self.loopThread = task.spawn(function()
 		while self.running do
 			self:stepLoop()
@@ -881,6 +1428,7 @@ end
 
 function AutoMiner:destroy()
 	self.running = false
+	self:releaseClaim()
 	for _, conn in ipairs(self.connections) do
 		conn:Disconnect()
 	end
