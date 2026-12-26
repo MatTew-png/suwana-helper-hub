@@ -30,6 +30,7 @@ export type Config = {
 	AUTO_SELL: boolean,         -- ขายปลาอัตโนมัติเมื่อกระเป๋าเต็ม
 	FAST_SELL: boolean,         -- ขายทันทีผ่าน Trade Remote เมื่อเดินถึงหน้าร้าน (ไม่ต้องรอกด UI)
 	AUTO_RESTOCK: boolean,      -- เติมเสบียงจากพ่อค้าร้านชำข้างๆ หลังขายปลาเสร็จ
+	AUTO_RESUME: boolean,       -- เริ่มตกปลาอัตโนมัติเมื่อเปิด Hub (ถ้าเคยตั้งจุดตกไว้แล้ว)
 	SELL_RESERVE_SLOTS: number, -- เว้นช่องว่างกี่ช่องก่อนไปขาย (0 = เต็มเป๊ะ)
 	WAIT_BITE_TIMEOUT: number,  -- รอปลากินนานสุดกี่วิแล้วค่อยเหวี่ยงใหม่
 	REEL_TIMEOUT: number,       -- กันค้างในมินิเกม
@@ -42,6 +43,7 @@ local DEFAULT_CONFIG: Config = {
 	AUTO_SELL = true,
 	FAST_SELL = true,
 	AUTO_RESTOCK = true,
+	AUTO_RESUME = false,
 	SELL_RESERVE_SLOTS = 0,
 	WAIT_BITE_TIMEOUT = 22,
 	REEL_TIMEOUT = 46,
@@ -198,6 +200,7 @@ function AutoFishing.new(overrides: { [string]: any }?)
 		loopThread = nil :: thread?,
 		onChangeCallback = nil :: (() -> ())?,
 		onRequestClosePanel = nil :: (() -> ())?,
+		onConfigSave = nil :: (() -> ())?,
 	}, AutoFishing)
 
 	return self
@@ -417,7 +420,13 @@ function AutoFishing:setFishingSpotHere(): boolean
 		flat = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
 	end
 	self.fishingAimDir = if flat.Magnitude >= 0.05 then flat.Unit else Vector3.new(0, 0, -1)
-	self:setStatus("บันทึกจุดตกปลา + ทิศเล็งน้ำแล้ว")
+	self:setStatus("บันทึกจุดตกปลา + ทิศเล็งน้ำลง config แล้ว")
+	if self.onConfigSave then
+		self.onConfigSave()
+	end
+	if self.onChangeCallback then
+		self.onChangeCallback()
+	end
 	return true
 end
 
@@ -427,8 +436,75 @@ function AutoFishing:setSellSpotHere(): boolean
 		return false
 	end
 	self.sellSpot = hrp.CFrame
-	self:setStatus("บันทึกจุดขายปลาแล้ว")
+	self:setStatus("บันทึกจุดขายปลาลง config แล้ว")
+	if self.onConfigSave then
+		self.onConfigSave()
+	end
+	if self.onChangeCallback then
+		self.onChangeCallback()
+	end
 	return true
+end
+
+function AutoFishing:exportSpots(): { [string]: any }
+	local function packCF(cf: CFrame?): { [string]: number }?
+		if not cf then
+			return nil
+		end
+		local p = cf.Position
+		local lv = cf.LookVector
+		return { x = p.X, y = p.Y, z = p.Z, lx = lv.X, ly = lv.Y, lz = lv.Z }
+	end
+	local function packV3(v: Vector3?): { [string]: number }?
+		if not v then
+			return nil
+		end
+		return { x = v.X, y = v.Y, z = v.Z }
+	end
+	return {
+		fishingSpot = packCF(self.fishingSpot),
+		fishingAimDir = packV3(self.fishingAimDir),
+		sellSpot = packCF(self.sellSpot),
+	}
+end
+
+function AutoFishing:importSpots(data: { [string]: any }?)
+	if type(data) ~= "table" then
+		return
+	end
+	local function unpackCF(t: any): CFrame?
+		if type(t) ~= "table" then
+			return nil
+		end
+		if type(t.x) ~= "number" or type(t.y) ~= "number" or type(t.z) ~= "number" then
+			return nil
+		end
+		local pos = Vector3.new(t.x, t.y, t.z)
+		local lv = Vector3.new(tonumber(t.lx) or 0, tonumber(t.ly) or 0, tonumber(t.lz) or -1)
+		if lv.Magnitude < 0.05 then
+			lv = Vector3.new(0, 0, -1)
+		end
+		return CFrame.lookAt(pos, pos + lv.Unit)
+	end
+	local function unpackV3(t: any): Vector3?
+		if type(t) ~= "table" then
+			return nil
+		end
+		if type(t.x) ~= "number" or type(t.y) ~= "number" or type(t.z) ~= "number" then
+			return nil
+		end
+		local v = Vector3.new(t.x, t.y, t.z)
+		return if v.Magnitude >= 0.05 then v.Unit else nil
+	end
+	local fs = unpackCF(data.fishingSpot)
+	local ad = unpackV3(data.fishingAimDir)
+	local ss = unpackCF(data.sellSpot)
+	if fs then self.fishingSpot = fs end
+	if ad then self.fishingAimDir = ad end
+	if ss then self.sellSpot = ss end
+	if self.fishingSpot then
+		self:setStatus("โหลดจุดตกปลาที่บันทึกไว้แล้ว")
+	end
 end
 
 function AutoFishing:alignCameraToWater(hrp: BasePart)
@@ -1641,13 +1717,27 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		function(v: number) self.config.CAST_POWER = v end
 	)
 
-	make("TextLabel", {
+	local autoResumeBtn = make("TextButton", {
 		LayoutOrder = 7,
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundColor3 = Color.WoodLight,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "🚀 เริ่มตกปลาอัตโนมัติเมื่อเปิด Hub: ปิด",
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+	}, page)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, autoResumeBtn)
+	ThaiUI.stroke(autoResumeBtn, Color.GoldDim, 1, 0.35)
+
+	make("TextLabel", {
+		LayoutOrder = 8,
 		Size = UDim2.new(1, 0, 0, 28),
 		BackgroundTransparency = 1,
 		TextWrapped = true,
 		FontFace = ThaiUI.Font.Body,
-		Text = "หันกล้องลงน้ำแล้วกด Set จุดตก · ยืนหน้าป้ายรับซื้อปลาแล้วกด Set จุดขาย",
+		Text = "จุดตก/จุดขายบันทึกถาวรแยกตามไอดี · เปิดด้านบนเพื่อให้เริ่มตกเองทุกครั้งที่รัน Hub",
 		TextSize = 10,
 		TextColor3 = Color.IvoryDim,
 	}, page)
@@ -1672,6 +1762,18 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 	table.insert(self.connections, restockBtn.Activated:Connect(function()
 		self.config.AUTO_RESTOCK = not self.config.AUTO_RESTOCK
 		self.lastRestockAt = 0
+		onStateChanged()
+	end))
+	table.insert(self.connections, autoResumeBtn.Activated:Connect(function()
+		self.config.AUTO_RESUME = not self.config.AUTO_RESUME
+		if self.config.AUTO_RESUME and not self.fishingSpot then
+			self:setStatus("เปิด Auto-Resume แล้ว (อย่าลืมกด Set จุดตกปลา)")
+		elseif self.config.AUTO_RESUME then
+			self:setStatus("เปิด Auto-Resume แล้ว (เปิด Hub รอบหน้าจะเริ่มตกทันที)")
+		end
+		if self.onConfigSave then
+			self.onConfigSave()
+		end
 		onStateChanged()
 	end))
 	table.insert(self.connections, sellNowBtn.Activated:Connect(function()
@@ -1702,6 +1804,8 @@ function AutoFishing:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		fastSellBtn.Text = if self.config.FAST_SELL then "ขายทันที ⚡" else "กด UI จริง"
 		restockBtn.BackgroundColor3 = self.config.AUTO_RESTOCK and Color.GoldDim or Color.WoodLight
 		restockBtn.Text = if self.config.AUTO_RESTOCK then "เติมเสบียง: ✓" else "เติมเสบียง: ✗"
+		autoResumeBtn.BackgroundColor3 = self.config.AUTO_RESUME and Color.Indigo or Color.WoodLight
+		autoResumeBtn.Text = if self.config.AUTO_RESUME then "🚀 เริ่มตกปลาอัตโนมัติเมื่อเปิด Hub: เปิด" else "🚀 เริ่มตกปลาอัตโนมัติเมื่อเปิด Hub: ปิด"
 	end
 end
 

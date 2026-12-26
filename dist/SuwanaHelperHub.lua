@@ -217,6 +217,7 @@ local FISH_CFG = {
 	AUTO_SELL = true,          -- ขายปลาออโต้เมื่อกระเป๋าเต็ม
 	FAST_SELL = true,          -- ขายทันทีผ่าน Trade Remote เมื่อเดินถึงหน้าร้าน (พับจอได้/ไม่รอ UI)
 	AUTO_RESTOCK = true,       -- เติมเสบียงจากพ่อค้าร้านชำข้างๆ หลังขายปลาเสร็จ (หมวก+ผ้า+ข้าว+น้ำ+น้ำแข็งไส+น้ำขิง)
+	AUTO_RESUME = false,       -- เริ่มตกปลาอัตโนมัติเมื่อเปิด Hub (ถ้าเคยตั้งจุดตกไว้แล้ว)
 	SELL_RESERVE_SLOTS = 0,    -- 0 = เต็มเป๊ะค่อยไปขาย
 	WAIT_BITE_TIMEOUT = 22,
 	REEL_TIMEOUT = 46,
@@ -2634,7 +2635,7 @@ function AutoFishing.setFishingSpotHere()
 		flat = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
 	end
 	AutoFishing.fishingAimDir = (flat.Magnitude >= 0.05) and flat.Unit or Vector3.new(0, 0, -1)
-	AutoFishing.setStatus("บันทึกจุดตกปลา + ทิศเล็งน้ำแล้ว")
+	AutoFishing.setStatus("บันทึกจุดตกปลา + ทิศเล็งน้ำลง config แล้ว")
 	return true
 end
 
@@ -2644,7 +2645,7 @@ function AutoFishing.setSellSpotHere()
 		return false
 	end
 	AutoFishing.sellSpot = hrp.CFrame
-	AutoFishing.setStatus("บันทึกจุดขายปลาแล้ว")
+	AutoFishing.setStatus("บันทึกจุดขายปลาลง config แล้ว")
 	return true
 end
 
@@ -3988,6 +3989,38 @@ end
 -- =========================================================
 -- [MODULE 8] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 21)
 -- =========================================================
+	local function packCF(cf)
+		if not cf then
+			return nil
+		end
+		local p = cf.Position
+		local lv = cf.LookVector
+		return { x = p.X, y = p.Y, z = p.Z, lx = lv.X, ly = lv.Y, lz = lv.Z }
+	end
+	local function unpackCF(t)
+		if type(t) ~= "table" or type(t.x) ~= "number" or type(t.y) ~= "number" or type(t.z) ~= "number" then
+			return nil
+		end
+		local pos = Vector3.new(t.x, t.y, t.z)
+		local lv = Vector3.new(tonumber(t.lx) or 0, tonumber(t.ly) or 0, tonumber(t.lz) or -1)
+		if lv.Magnitude < 0.05 then
+			lv = Vector3.new(0, 0, -1)
+		end
+		return CFrame.lookAt(pos, pos + lv.Unit)
+	end
+	local function packV3(v)
+		if not v then
+			return nil
+		end
+		return { x = v.X, y = v.Y, z = v.Z }
+	end
+	local function unpackV3(t)
+		if type(t) ~= "table" or type(t.x) ~= "number" or type(t.y) ~= "number" or type(t.z) ~= "number" then
+			return nil
+		end
+		local v = Vector3.new(t.x, t.y, t.z)
+		return (v.Magnitude >= 0.05) and v.Unit or nil
+	end
 	local PERF_CFG = { FPS_CAP = 60, LOW_FX = false }
 	local CFG_FILE = "suwana_cfg_" .. tostring(LocalPlayer.UserId) .. ".json"
 	local function saveConfigNow()
@@ -4015,6 +4048,10 @@ end
 					AUTO_SELL = FISH_CFG.AUTO_SELL,
 					FAST_SELL = FISH_CFG.FAST_SELL,
 					AUTO_RESTOCK = FISH_CFG.AUTO_RESTOCK,
+					AUTO_RESUME = FISH_CFG.AUTO_RESUME,
+					fishingSpot = packCF(AutoFishing.fishingSpot),
+					fishingAimDir = packV3(AutoFishing.fishingAimDir),
+					sellSpot = packCF(AutoFishing.sellSpot),
 				},
 				miner = {
 					WALK_TO_ORE = MINER_CFG.WALK_TO_ORE,
@@ -4049,7 +4086,23 @@ end
 						for k, v in pairs(decoded.auto) do AUTO_CFG[k] = v end
 					end
 					if type(decoded.fish) == "table" then
-						for k, v in pairs(decoded.fish) do FISH_CFG[k] = v end
+						for k, v in pairs(decoded.fish) do
+							if k == "fishingSpot" then
+								local cf = unpackCF(v)
+								if cf then AutoFishing.fishingSpot = cf end
+							elseif k == "fishingAimDir" then
+								local dir = unpackV3(v)
+								if dir then AutoFishing.fishingAimDir = dir end
+							elseif k == "sellSpot" then
+								local cf = unpackCF(v)
+								if cf then AutoFishing.sellSpot = cf end
+							else
+								FISH_CFG[k] = v
+							end
+						end
+						if AutoFishing.fishingSpot then
+							AutoFishing.setStatus("โหลดจุดตกปลาที่บันทึกไว้แล้ว")
+						end
 					end
 					if type(decoded.miner) == "table" then
 						for k, v in pairs(decoded.miner) do MINER_CFG[k] = v end
@@ -4206,7 +4259,7 @@ local panel = make("Frame", {
 		BackgroundColor3 = Color.GoldDim,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "v10.2",
+		Text = "v10.3",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
@@ -5663,13 +5716,27 @@ makeStepperRow(fishPage, 6, "แรงเหวี่ยงเบ็ด", "%", 2
 	function(v) FISH_CFG.CAST_POWER = v end
 )
 
-make("TextLabel", {
+local fishAutoResumeBtn = make("TextButton", {
 	LayoutOrder = 7,
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundColor3 = Color.WoodLight,
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "🚀 เริ่มตกปลาอัตโนมัติเมื่อเปิด Hub: ปิด",
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+}, fishPage)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, fishAutoResumeBtn)
+ThaiUI.stroke(fishAutoResumeBtn, Color.GoldDim, 1, 0.35)
+
+make("TextLabel", {
+	LayoutOrder = 8,
 	Size = UDim2.new(1, 0, 0, 28),
 	BackgroundTransparency = 1,
 	TextWrapped = true,
 	FontFace = ThaiUI.Font.Body,
-	Text = "หันกล้องลงน้ำแล้วกด Set จุดตก · ยืนหน้าป้ายรับซื้อปลาแล้วกด Set จุดขาย",
+	Text = "จุดตก/จุดขายบันทึกถาวรแยกตามไอดี · เปิดด้านบนเพื่อให้เริ่มตกเองทุกครั้งที่รัน Hub",
 	TextSize = 10,
 	TextColor3 = Color.IvoryDim,
 }, fishPage)
@@ -6033,6 +6100,8 @@ refreshUI = function()
 	fishFastSellBtn.Text = FISH_CFG.FAST_SELL and "ขายทันที ⚡" or "กด UI จริง"
 	fishRestockBtn.BackgroundColor3 = FISH_CFG.AUTO_RESTOCK and Color.GoldDim or Color.WoodLight
 	fishRestockBtn.Text = FISH_CFG.AUTO_RESTOCK and "เติมเสบียง: ✓" or "เติมเสบียง: ✗"
+	fishAutoResumeBtn.BackgroundColor3 = FISH_CFG.AUTO_RESUME and Color.Indigo or Color.WoodLight
+	fishAutoResumeBtn.Text = FISH_CFG.AUTO_RESUME and "🚀 เริ่มตกปลาอัตโนมัติเมื่อเปิด Hub: เปิด" or "🚀 เริ่มตกปลาอัตโนมัติเมื่อเปิด Hub: ปิด"
 
 	local radarActiveCnt = 0
 	for _, def in ipairs(SpecialRadar.ENTITY_DEFS) do
@@ -6467,9 +6536,23 @@ table.insert(connections, toggleFishBtn.Activated:Connect(function()
 end))
 table.insert(connections, setFishSpotBtn.Activated:Connect(function()
 	AutoFishing.setFishingSpotHere()
+	saveConfigNow()
+	refreshUI()
 end))
 table.insert(connections, setSellSpotBtn.Activated:Connect(function()
 	AutoFishing.setSellSpotHere()
+	saveConfigNow()
+	refreshUI()
+end))
+table.insert(connections, fishAutoResumeBtn.Activated:Connect(function()
+	FISH_CFG.AUTO_RESUME = not FISH_CFG.AUTO_RESUME
+	if FISH_CFG.AUTO_RESUME and not AutoFishing.fishingSpot then
+		AutoFishing.setStatus("เปิด Auto-Resume แล้ว (อย่าลืมกด Set จุดตกปลา)")
+	elseif FISH_CFG.AUTO_RESUME then
+		AutoFishing.setStatus("เปิด Auto-Resume แล้ว (เปิด Hub รอบหน้าจะเริ่มตกทันที)")
+	end
+	saveConfigNow()
+	refreshUI()
 end))
 table.insert(connections, fishAutoSellBtn.Activated:Connect(function()
 	FISH_CFG.AUTO_SELL = not FISH_CFG.AUTO_SELL
@@ -6716,6 +6799,24 @@ end
 gui.Parent = PlayerGui
 selectTab("auto")
 refreshUI()
+
+-- Auto-resume saved fishing spot on Hub launch (per-UserId opt-in)
+if FISH_CFG.AUTO_RESUME and AutoFishing.fishingSpot then
+	task.delay(3.0, function()
+		if running and FISH_CFG.AUTO_RESUME and not FISH_CFG.ENABLED and AutoFishing.fishingSpot then
+			if not AutoFishing.hasBagSynced then
+				pcall(function()
+					BagAction:FireServer("ready")
+				end)
+				task.wait(0.8)
+			end
+			FISH_CFG.ENABLED = true
+			AutoFishing.statusText = "เริ่มตกปลาอัตโนมัติจากจุดที่บันทึกไว้..."
+			sendNotify("🎣 Auto-Resume", "เริ่มเดินไปจุดตกปลาที่บันทึกไว้แล้ว")
+			refreshUI()
+		end
+	end)
+end
 
 table.insert(threads, task.spawn(function()
 	while running do
