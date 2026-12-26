@@ -2382,6 +2382,9 @@ pcall(function()
 end)
 AutoFishing.lastBuyerData = nil
 AutoFishing.lastBuyerAt = 0
+AutoFishing.suppressBuyerUntil = 0
+AutoFishing.sellRetryAfter = 0
+AutoFishing.lastCloseBuyerAt = 0
 AutoFishing.mouseHeld = false
 AutoFishing.lastClickX = 320
 AutoFishing.lastClickY = 320
@@ -3099,8 +3102,10 @@ function AutoFishing.sellAllFishNow()
 			local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
 				return FishBuyerTrade:InvokeServer("SellAll", payload)
 			end)
+			AutoFishing.suppressBuyerUntil = os.clock() + 3.5
 			AutoFishing.closeBuyerGui()
 			if okFast and fastOk == true then
+				AutoFishing.sellRetryAfter = os.clock() + 4.0
 				local earnedNum = math.floor(tonumber(fastEarned) or 0)
 				if earnedNum > 0 then
 					AutoFishing.setStatus(string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum))
@@ -3112,15 +3117,19 @@ function AutoFishing.sellAllFishNow()
 				AutoFishing.closeBuyerGui()
 				return finish(true)
 			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
+				AutoFishing.sellRetryAfter = os.clock() + 5.0
 				AutoFishing.setStatus("ขายปลาไม่สำเร็จ: " .. fastMsg)
 				task.wait(0.75)
 				return finish(false)
 			else
+				AutoFishing.sellRetryAfter = os.clock() + 5.0
 				AutoFishing.setStatus("ขายปลาไม่สำเร็จ ลองโหมดกด UI จริง")
 				task.wait(0.75)
 				return finish(false)
 			end
 		else
+			AutoFishing.suppressBuyerUntil = os.clock() + 2.0
+			AutoFishing.sellRetryAfter = os.clock() + 5.0
 			AutoFishing.closeBuyerGui()
 			AutoFishing.setStatus("ไม่พบข้อมูลปลาจากร้านรับซื้อ")
 			task.wait(0.75)
@@ -3234,16 +3243,20 @@ function AutoFishing.sellAllFishNow()
 		end
 	end
 
+	AutoFishing.suppressBuyerUntil = os.clock() + 3.0
 	task.wait(randRange(0.45, 0.70))
 	AutoFishing.closeBuyerGui()
 
 	if soldOk then
+		AutoFishing.sellRetryAfter = os.clock() + 4.0
 		AutoFishing.waitForBagSyncAfterSell(prevSyncAt, prevFishCount)
 		if FISH_CFG.AUTO_RESTOCK then
 			AutoFishing.restockSuppliesIfNeeded()
 		end
 		task.wait(randRange(0.30, 0.50))
 		AutoFishing.setStatus("ขายปลาเรียบร้อย → กลับจุดตกปลา")
+	else
+		AutoFishing.sellRetryAfter = os.clock() + 5.0
 	end
 	return finish(soldOk)
 end
@@ -3553,10 +3566,21 @@ function AutoFishing.stepLoop()
 		return
 	end
 
-	-- Safety net: if FishBuyerGui is stuck open while we're NOT actively selling, close it cleanly via ThaiUI.Closers
+	-- Only auto-close FishBuyerGui during the brief post-sell grace window (late server Open echo);
+	-- if the USER opened it manually, pause politely instead of slamming it shut!
 	local strayBuyer = PlayerGui:FindFirstChild("FishBuyerGui")
 	if strayBuyer and strayBuyer.Enabled then
-		AutoFishing.closeBuyerGui()
+		if os.clock() < AutoFishing.suppressBuyerUntil then
+			if (os.clock() - AutoFishing.lastCloseBuyerAt) > 0.6 then
+				AutoFishing.lastCloseBuyerAt = os.clock()
+				AutoFishing.closeBuyerGui()
+			end
+		else
+			AutoFishing.setMouseHeld(false)
+			AutoFishing.setStatus("พักชั่วคราว (หน้าต่างขายปลาเปิดอยู่)")
+			task.wait(0.4)
+			return
+		end
 	end
 
 	local char, hum, hrp = AutoMiner.getCharParts()
@@ -3567,7 +3591,7 @@ function AutoFishing.stepLoop()
 		return
 	end
 
-	if AutoFishing.isBagFull() and AutoFishing.bridge.state ~= "reel" then
+	if AutoFishing.isBagFull() and AutoFishing.bridge.state ~= "reel" and os.clock() >= AutoFishing.sellRetryAfter then
 		if AutoFishing.fishInBag > 0 or not AutoFishing.hasBagSynced then
 			AutoFishing.sellAllFishNow()
 			return
@@ -4332,7 +4356,7 @@ local panel = make("Frame", {
 		BackgroundColor3 = Color.GoldDim,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "v10.5",
+		Text = "v10.6",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
@@ -6919,7 +6943,13 @@ end))
 
 table.insert(threads, task.spawn(function()
 	while running do
-		AutoFishing.stepLoop()
+		local ok, err = pcall(AutoFishing.stepLoop)
+		if not ok then
+			AutoFishing.selling = false
+			AutoFishing.setMouseHeld(false)
+			AutoFishing.setStatus("รีเซ็ตลูปตกปลา: " .. tostring(err):sub(1, 36))
+			task.wait(1.0)
+		end
 	end
 end))
 

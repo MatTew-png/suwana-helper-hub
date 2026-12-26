@@ -188,6 +188,9 @@ function AutoFishing.new(overrides: { [string]: any }?)
 		selling = false,
 		lastBuyerData = nil :: any,
 		lastBuyerAt = 0,
+		suppressBuyerUntil = 0,
+		sellRetryAfter = 0,
+		lastCloseBuyerAt = 0,
 		mouseHeld = false,
 		lastClickX = 320,
 		lastClickY = 320,
@@ -964,8 +967,10 @@ function AutoFishing:sellAllFishNow(): boolean
 			local okFast, fastOk, fastMsg, _, fastEarned = pcall(function()
 				return self.buyerTrade:InvokeServer("SellAll", payload)
 			end)
+			self.suppressBuyerUntil = os.clock() + 3.5
 			self:closeBuyerGui()
 			if okFast and fastOk == true then
+				self.sellRetryAfter = os.clock() + 4.0
 				local earnedNum = math.floor(tonumber(fastEarned) or 0)
 				if earnedNum > 0 then
 					self:setStatus(string.format("ขายทันทีสำเร็จ +%d เหรียญ!", earnedNum))
@@ -977,15 +982,19 @@ function AutoFishing:sellAllFishNow(): boolean
 				self:closeBuyerGui()
 				return finish(true)
 			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
+				self.sellRetryAfter = os.clock() + 5.0
 				self:setStatus("ขายปลาไม่สำเร็จ: " .. fastMsg)
 				task.wait(0.75)
 				return finish(false)
 			else
+				self.sellRetryAfter = os.clock() + 5.0
 				self:setStatus("ขายปลาไม่สำเร็จ ลองโหมดกด UI จริง")
 				task.wait(0.75)
 				return finish(false)
 			end
 		else
+			self.suppressBuyerUntil = os.clock() + 2.0
+			self.sellRetryAfter = os.clock() + 5.0
 			self:closeBuyerGui()
 			self:setStatus("ไม่พบข้อมูลปลาจากร้านรับซื้อ")
 			task.wait(0.75)
@@ -1469,10 +1478,21 @@ function AutoFishing:stepLoop()
 		return
 	end
 
-	-- Safety net: if FishBuyerGui is stuck open while we're NOT actively selling, close it cleanly via ThaiUI.Closers
+	-- Only auto-close FishBuyerGui during the brief post-sell grace window (late server Open echo);
+	-- if the USER opened it manually, pause politely instead of slamming it shut!
 	local strayBuyer = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
 	if strayBuyer and strayBuyer.Enabled then
-		self:closeBuyerGui()
+		if os.clock() < self.suppressBuyerUntil then
+			if (os.clock() - self.lastCloseBuyerAt) > 0.6 then
+				self.lastCloseBuyerAt = os.clock()
+				self:closeBuyerGui()
+			end
+		else
+			self:setMouseHeld(false)
+			self:setStatus("พักชั่วคราว (หน้าต่างขายปลาเปิดอยู่)")
+			task.wait(0.4)
+			return
+		end
 	end
 
 	local _, hum, hrp = self:getCharParts()
@@ -1483,8 +1503,8 @@ function AutoFishing:stepLoop()
 		return
 	end
 
-	-- 1) Check bag full -> sell fish (guard against bag full of non-fish items)
-	if self:isBagFull() and self.bridge.state ~= "reel" then
+	-- 1) Check bag full -> sell fish (guard against bag full of non-fish items + retry cooldown)
+	if self:isBagFull() and self.bridge.state ~= "reel" and os.clock() >= self.sellRetryAfter then
 		if self.fishInBag > 0 or not self.hasBagSynced then
 			self:sellAllFishNow()
 			return
@@ -1957,7 +1977,15 @@ function AutoFishing:start()
 
 	self.loopThread = task.spawn(function()
 		while self.running do
-			self:stepLoop()
+			local ok, err = pcall(function()
+				self:stepLoop()
+			end)
+			if not ok then
+				self.selling = false
+				self:setMouseHeld(false)
+				self:setStatus("รีเซ็ตลูปตกปลา: " .. tostring(err):sub(1, 36))
+				task.wait(1.0)
+			end
 		end
 	end)
 end
