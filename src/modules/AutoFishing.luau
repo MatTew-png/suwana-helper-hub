@@ -297,6 +297,12 @@ function AutoFishing:getSafeClickPoint(): (number, number)
 end
 
 function AutoFishing:sendMouseState(isDown: boolean, moveCursorFirst: boolean?)
+	if isDown then
+		local bg = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
+		if bg and bg.Enabled then
+			return
+		end
+	end
 	self.mouseHeld = isDown
 	if isDown then
 		local x, y = self:getSafeClickPoint()
@@ -767,12 +773,70 @@ function AutoFishing:findBuyerButton(buyerGui: ScreenGui, matcher: (TextButton) 
 	return nil
 end
 
-function AutoFishing:closeBuyerGui()
+function AutoFishing:findBuyerCloseButton(bg: ScreenGui): TextButton?
+	-- 1) Text match (covers unicode variants)
+	local byText = self:findBuyerButton(bg, function(b)
+		local t = string.gsub(b.Text or "", "%s+", "")
+		return t == "✕" or t == "×" or t == "X" or t == "x" or t == "✖"
+	end)
+	if byText then
+		return byText
+	end
+	-- 2) Structural fallback: small square button in top-right corner of FishBuyerGui.Window
+	local win = bg:FindFirstChild("Window")
+	if win then
+		local best: TextButton? = nil
+		local bestScore = -math.huge
+		for _, desc in ipairs(win:GetDescendants()) do
+			if desc:IsA("TextButton") and isEffectivelyVisible(desc) then
+				local sz = desc.AbsoluteSize
+				if sz.X > 10 and sz.X <= 60 and sz.Y > 10 and sz.Y <= 60 then
+					local score = desc.AbsolutePosition.X - desc.AbsolutePosition.Y
+					if score > bestScore then
+						bestScore = score
+						best = desc
+					end
+				end
+			end
+		end
+		return best
+	end
+	return nil
+end
+
+function AutoFishing:closeBuyerGui(): boolean
 	local bg = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
 	if not bg or not bg.Enabled then
-		return
+		return true
 	end
-	-- 0) Cleanest & 100% deterministic: invoke FishBuyerClient's own setOpen(false) registered in ThaiUI.Closers!
+
+	local function fireBtn(btn: GuiButton?)
+		if not btn then
+			return
+		end
+		pcall(function()
+			local fs = (getfenv() :: any).firesignal
+			if type(fs) == "function" then
+				fs(btn.Activated)
+			end
+		end)
+		if bg.Enabled then
+			pcall(function()
+				local gc = (getfenv() :: any).getconnections
+				if type(gc) == "function" then
+					for _, conn in ipairs(gc(btn.Activated)) do
+						if type(conn.Fire) == "function" then
+							conn:Fire()
+						elseif type(conn.Function) == "function" then
+							task.spawn(conn.Function)
+						end
+					end
+				end
+			end)
+		end
+	end
+
+	-- 1) Cleanest: ThaiUI.Closers["FishBuyerGui"]() (works when sharing game's module cache)
 	pcall(function()
 		local mod = ReplicatedStorage:FindFirstChild("ThaiUI")
 		if mod and mod:IsA("ModuleScript") then
@@ -783,46 +847,40 @@ function AutoFishing:closeBuyerGui()
 		end
 	end)
 	local wt0 = os.clock()
-	while (os.clock() - wt0) < 0.45 and bg.Enabled do
+	while (os.clock() - wt0) < 0.35 and bg.Enabled do
 		task.wait(0.05)
 	end
 	if not bg.Enabled then
-		return
+		return true
 	end
 
-	local closeBtn = self:findBuyerButton(bg, function(b)
-		return b.Text == "✕" or b.Text == "×" or b.Text == "X"
-	end)
-	-- 1) Most reliable across 3D-off / unfocused / GuiInset / small multi-window sizes: firesignal
+	-- 2) Direct signal invoke on closeBtn (works even with isolated require cache & 3D OFF)
+	local closeBtn = self:findBuyerCloseButton(bg)
 	if closeBtn then
-		pcall(function()
-			local fn = (getfenv() :: any).firesignal
-			if type(fn) == "function" then
-				fn(closeBtn.Activated)
-			end
-		end)
+		fireBtn(closeBtn)
 		local wt = os.clock()
 		while (os.clock() - wt) < 0.35 and bg.Enabled do
 			task.wait(0.05)
 		end
-	end
-	-- 2) Fallback: firesignal on Dim (outside confirm modal)
-	if bg.Enabled then
-		local dim = bg:FindFirstChild("Dim")
-		if dim and dim:IsA("GuiButton") then
-			pcall(function()
-				local fn = (getfenv() :: any).firesignal
-				if type(fn) == "function" then
-					fn(dim.Activated)
-				end
-			end)
-			local wt = os.clock()
-			while (os.clock() - wt) < 0.30 and bg.Enabled do
-				task.wait(0.05)
-			end
+		if not bg.Enabled then
+			return true
 		end
 	end
-	-- 3) Fallback: click actual closeBtn with both 0 and GuiInset Y offsets
+
+	-- 3) Direct signal invoke on Dim backdrop
+	local dim = bg:FindFirstChild("Dim")
+	if dim and dim:IsA("GuiButton") then
+		fireBtn(dim)
+		local wt = os.clock()
+		while (os.clock() - wt) < 0.35 and bg.Enabled do
+			task.wait(0.05)
+		end
+		if not bg.Enabled then
+			return true
+		end
+	end
+
+	-- 4) VIM click on actual closeBtn with both 0 and GuiInset Y offsets
 	if bg.Enabled and closeBtn then
 		local okInset, topLeft = pcall(function()
 			return GuiService:GetGuiInset()
@@ -835,26 +893,42 @@ function AutoFishing:closeBuyerGui()
 				task.wait(0.05)
 			end
 			if not bg.Enabled then
-				break
+				return true
 			end
 		end
 	end
-	-- 4) Final fallback: click Dim safely near left-edge OUTSIDE the centered panel (never screen center!)
+
+	-- 5) Final fallback: VIM click true outer corners of viewport (OUTSIDE the 24px-margined panel!)
 	if bg.Enabled then
-		local dim = bg:FindFirstChild("Dim")
-		if dim and dim:IsA("GuiObject") then
-			local cx = math.max(8, math.floor(dim.AbsolutePosition.X + 16))
-			local cy = math.max(60, math.floor(dim.AbsolutePosition.Y + 140))
+		local cam = workspace.CurrentCamera
+		local vp = if cam then cam.ViewportSize else Vector2.new(960, 540)
+		local corners = {
+			{ 5, math.floor(vp.Y * 0.5) },
+			{ math.floor(vp.X - 5), math.floor(vp.Y * 0.5) },
+			{ 5, 6 },
+		}
+		for _, pt in ipairs(corners) do
 			pcall(function()
-				VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
+				VirtualInputManager:SendMouseMoveEvent(pt[1], pt[2], game)
 				task.wait(0.04)
-				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+				VirtualInputManager:SendMouseButtonEvent(pt[1], pt[2], 0, true, game, 1)
 				task.wait(0.05)
-				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+				VirtualInputManager:SendMouseButtonEvent(pt[1], pt[2], 0, false, game, 1)
 			end)
-			task.wait(0.25)
+			local wt = os.clock()
+			while (os.clock() - wt) < 0.25 and bg.Enabled do
+				task.wait(0.05)
+			end
+			if not bg.Enabled then
+				return true
+			end
 		end
 	end
+
+	if bg.Enabled then
+		self:setStatus("ปิดหน้าต่างขายไม่ลง (กด X 1 ครั้ง)")
+	end
+	return not bg.Enabled
 end
 
 function AutoFishing:waitForBagSyncAfterSell(prevSyncAt: number, prevFishCount: number)
@@ -1478,6 +1552,8 @@ function AutoFishing:stepLoop()
 		return
 	end
 
+	-- Only auto-close FishBuyerGui during the brief post-sell grace window (late server Open echo);
+	-- if the USER opened it manually, pause politely instead of slamming it shut!
 	-- Only auto-close FishBuyerGui during the brief post-sell grace window (late server Open echo);
 	-- if the USER opened it manually, pause politely instead of slamming it shut!
 	local strayBuyer = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
