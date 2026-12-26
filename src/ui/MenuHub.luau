@@ -140,7 +140,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		BackgroundColor3 = Color.GoldDim,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "v10.1",
+		Text = "v10.2",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
@@ -239,6 +239,8 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 	local curFpsCap = 60
 	local render3dOn = true
 	local lowFxApplied = false
+	local ultraAfkOn = false
+	local prevMasterVolume: number? = nil
 
 	local function applyFpsCap(n: number)
 		curFpsCap = n
@@ -253,21 +255,56 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 	local function applyLowFx()
 		lowFxApplied = true
 		pcall(function()
-			game:GetService("Lighting").GlobalShadows = false
+			local lighting = game:GetService("Lighting")
+			lighting.GlobalShadows = false
+			lighting.EnvironmentDiffuseScale = 0
+			lighting.EnvironmentSpecularScale = 0
+			for _, eff in ipairs(lighting:GetChildren()) do
+				if eff:IsA("PostEffect") then
+					(eff :: any).Enabled = false
+				end
+			end
+		end)
+		pcall(function()
+			local terrain = workspace:FindFirstChildOfClass("Terrain")
+			if terrain then
+				terrain.WaterWaveSize = 0
+				terrain.WaterWaveSpeed = 0
+				terrain.WaterReflectance = 0
+			end
 		end)
 		pcall(function()
 			(settings() :: any).Rendering.QualityLevel = Enum.QualityLevel.Level01
 		end)
 		for _, inst in ipairs(workspace:GetDescendants()) do
-			if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") then
+			if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+				or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles")
+				or inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
 				(inst :: any).Enabled = false
 			end
 		end
 	end
 
+	local function setMuted(muted: boolean)
+		pcall(function()
+			local gs = (UserSettings() :: any):GetService("UserGameSettings")
+			if muted then
+				if prevMasterVolume == nil then
+					prevMasterVolume = gs.MasterVolume
+				end
+				gs.MasterVolume = 0
+			else
+				if prevMasterVolume ~= nil then
+					gs.MasterVolume = prevMasterVolume
+					prevMasterVolume = nil
+				end
+			end
+		end)
+	end
+
 	local fpsBtn = make("TextButton", {
 		LayoutOrder = 1,
-		Size = UDim2.new(0.34, -3, 1, 0),
+		Size = UDim2.new(0.25, -3, 1, 0),
 		BackgroundColor3 = Color.Wood,
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
@@ -282,12 +319,12 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 
 	local renderBtn = make("TextButton", {
 		LayoutOrder = 2,
-		Size = UDim2.new(0.33, -3, 1, 0),
+		Size = UDim2.new(0.25, -3, 1, 0),
 		BackgroundColor3 = Color.Jade,
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "3D: เปิด (F7)",
+		Text = "3D: เปิด",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
@@ -296,25 +333,73 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 
 	local fxBtn = make("TextButton", {
 		LayoutOrder = 3,
-		Size = UDim2.new(0.33, -2, 1, 0),
+		Size = UDim2.new(0.24, -3, 1, 0),
 		BackgroundColor3 = Color.WoodLight,
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "ลดเอฟเฟกต์",
+		Text = "ลดFX",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
 	}, perfBar)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, fxBtn)
 
+	local afkBtn = make("TextButton", {
+		LayoutOrder = 4,
+		Size = UDim2.new(0.26, -3, 1, 0),
+		BackgroundColor3 = Color.Indigo,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "AFK 1คลิก",
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+		ZIndex = 4,
+	}, perfBar)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, afkBtn)
+
+	local function refreshPerfButtons()
+		fpsBtn.Text = "⚡ FPS: " .. tostring(curFpsCap)
+		fpsBtn.BackgroundColor3 = if curFpsCap == 60 then Color.Wood elseif curFpsCap == 30 then Color.Indigo else Color.GoldDim
+		renderBtn.BackgroundColor3 = render3dOn and Color.Jade or Color.Oxblood
+		renderBtn.Text = if render3dOn then "3D: เปิด" else "3D: ปิด"
+		fxBtn.BackgroundColor3 = lowFxApplied and Color.Jade or Color.WoodLight
+		fxBtn.Text = if lowFxApplied then "ลดFX ✓" else "ลดFX"
+		afkBtn.BackgroundColor3 = ultraAfkOn and Color.GoldDim or Color.Indigo
+		afkBtn.Text = if ultraAfkOn then "AFK: เปิด ✓" else "AFK 1คลิก"
+	end
+
 	local function toggle3DRender()
 		render3dOn = not render3dOn
 		pcall(function()
 			game:GetService("RunService"):Set3dRenderingEnabled(render3dOn)
 		end)
-		renderBtn.BackgroundColor3 = render3dOn and Color.Jade or Color.Oxblood
-		renderBtn.Text = if render3dOn then "3D: เปิด (F7)" else "3D: ปิด (F7)"
+		if render3dOn and ultraAfkOn then
+			ultraAfkOn = false
+		end
+		refreshPerfButtons()
+	end
+
+	local function toggleUltraAfk()
+		ultraAfkOn = not ultraAfkOn
+		if ultraAfkOn then
+			applyLowFx()
+			applyFpsCap(15)
+			render3dOn = false
+			pcall(function()
+				game:GetService("RunService"):Set3dRenderingEnabled(false)
+			end)
+			setMuted(true)
+		else
+			render3dOn = true
+			pcall(function()
+				game:GetService("RunService"):Set3dRenderingEnabled(true)
+			end)
+			applyFpsCap(60)
+			setMuted(false)
+		end
+		refreshPerfButtons()
 	end
 
 	make("TextLabel", {
@@ -536,15 +621,14 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 	table.insert(self.connections, fpsBtn.Activated:Connect(function()
 		local nextCap = if curFpsCap == 60 then 30 elseif curFpsCap == 30 then 15 else 60
 		applyFpsCap(nextCap)
-		fpsBtn.Text = "⚡ FPS: " .. tostring(nextCap)
-		fpsBtn.BackgroundColor3 = if nextCap == 60 then Color.Wood elseif nextCap == 30 then Color.Indigo else Color.GoldDim
+		refreshPerfButtons()
 	end))
 	table.insert(self.connections, renderBtn.Activated:Connect(toggle3DRender))
 	table.insert(self.connections, fxBtn.Activated:Connect(function()
 		applyLowFx()
-		fxBtn.BackgroundColor3 = Color.Jade
-		fxBtn.Text = if lowFxApplied then "ลดเอฟเฟกต์ ✓" else "ลดเอฟเฟกต์"
+		refreshPerfButtons()
 	end))
+	table.insert(self.connections, afkBtn.Activated:Connect(toggleUltraAfk))
 	table.insert(self.connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		if gameProcessed or UserInputService:GetFocusedTextBox() then
 			return
@@ -558,6 +642,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 			game:GetService("RunService"):Set3dRenderingEnabled(true)
 		end)
 		applyFpsCap(60)
+		setMuted(false)
 	end)
 
 	table.insert(self.connections, gui.Destroying:Connect(function()

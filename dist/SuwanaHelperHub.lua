@@ -3988,6 +3988,7 @@ end
 -- =========================================================
 -- [MODULE 8] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 21)
 -- =========================================================
+	local PERF_CFG = { FPS_CAP = 60, LOW_FX = false }
 	local CFG_FILE = "suwana_cfg_" .. tostring(LocalPlayer.UserId) .. ".json"
 	local function saveConfigNow()
 		pcall(function()
@@ -4029,6 +4030,10 @@ end
 					WORLD_MARKERS = RADAR_CFG.WORLD_MARKERS,
 					NOTIFY = RADAR_CFG.NOTIFY,
 				},
+				perf = {
+					FPS_CAP = PERF_CFG.FPS_CAP,
+					LOW_FX = PERF_CFG.LOW_FX,
+				},
 			}
 			wf(CFG_FILE, game:GetService("HttpService"):JSONEncode(data))
 		end)
@@ -4052,11 +4057,15 @@ end
 					if type(decoded.radar) == "table" then
 						for k, v in pairs(decoded.radar) do RADAR_CFG[k] = v end
 					end
+					if type(decoded.perf) == "table" then
+						for k, v in pairs(decoded.perf) do PERF_CFG[k] = v end
+					end
 				end
 			end
 		end
 	end)
 
+	local prevMasterVolume = nil
 	local function stopAll()
 	if not running then
 		return
@@ -4082,6 +4091,12 @@ end
 		local fn = setfpscap
 		if type(fn) == "function" then
 			fn(60)
+		end
+	end)
+	pcall(function()
+		if prevMasterVolume ~= nil then
+			UserSettings():GetService("UserGameSettings").MasterVolume = prevMasterVolume
+			prevMasterVolume = nil
 		end
 	end)
 	AutoCultivation.sprintingNow = false
@@ -4191,7 +4206,7 @@ local panel = make("Frame", {
 		BackgroundColor3 = Color.GoldDim,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "v10.1",
+		Text = "v10.2",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
@@ -4286,10 +4301,14 @@ make("UIListLayout", {
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, perfBar)
 
-local curFpsCap = 60
+local curFpsCap = (tonumber(PERF_CFG.FPS_CAP) == 30 or tonumber(PERF_CFG.FPS_CAP) == 15) and tonumber(PERF_CFG.FPS_CAP) or 60
 local render3dOn = true
+local lowFxApplied = (PERF_CFG.LOW_FX == true)
+local ultraAfkOn = false
+
 local function applyFpsCap(n)
 	curFpsCap = n
+	PERF_CFG.FPS_CAP = n
 	pcall(function()
 		local fn = setfpscap
 		if type(fn) == "function" then
@@ -4298,22 +4317,58 @@ local function applyFpsCap(n)
 	end)
 end
 local function applyLowFx()
+	lowFxApplied = true
+	PERF_CFG.LOW_FX = true
 	pcall(function()
-		game:GetService("Lighting").GlobalShadows = false
+		local lighting = game:GetService("Lighting")
+		lighting.GlobalShadows = false
+		lighting.EnvironmentDiffuseScale = 0
+		lighting.EnvironmentSpecularScale = 0
+		for _, eff in ipairs(lighting:GetChildren()) do
+			if eff:IsA("PostEffect") then
+				eff.Enabled = false
+			end
+		end
+	end)
+	pcall(function()
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+		end
 	end)
 	pcall(function()
 		settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
 	end)
 	for _, inst in ipairs(workspace:GetDescendants()) do
-		if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") then
+		if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+			or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles")
+			or inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
 			inst.Enabled = false
 		end
 	end
 end
+local function setMuted(muted)
+	pcall(function()
+		local gs = UserSettings():GetService("UserGameSettings")
+		if muted then
+			if prevMasterVolume == nil then
+				prevMasterVolume = gs.MasterVolume
+			end
+			gs.MasterVolume = 0
+		else
+			if prevMasterVolume ~= nil then
+				gs.MasterVolume = prevMasterVolume
+				prevMasterVolume = nil
+			end
+		end
+	end)
+end
 
 local fpsBtn = make("TextButton", {
 	LayoutOrder = 1,
-	Size = UDim2.new(0.34, -3, 1, 0),
+	Size = UDim2.new(0.25, -3, 1, 0),
 	BackgroundColor3 = Color.Wood,
 	BorderSizePixel = 0,
 	AutoButtonColor = false,
@@ -4328,12 +4383,12 @@ ThaiUI.stroke(fpsBtn, Color.WoodLine, 1, 0.35)
 
 local renderBtn = make("TextButton", {
 	LayoutOrder = 2,
-	Size = UDim2.new(0.33, -3, 1, 0),
+	Size = UDim2.new(0.25, -3, 1, 0),
 	BackgroundColor3 = Color.Jade,
 	BorderSizePixel = 0,
 	AutoButtonColor = false,
 	FontFace = ThaiUI.Font.BodyBold,
-	Text = "3D: เปิด (F7)",
+	Text = "3D: เปิด",
 	TextSize = 10,
 	TextColor3 = Color.Ivory,
 	ZIndex = 4,
@@ -4342,39 +4397,98 @@ make("UICorner", { CornerRadius = UDim.new(0, 6) }, renderBtn)
 
 local fxBtn = make("TextButton", {
 	LayoutOrder = 3,
-	Size = UDim2.new(0.33, -2, 1, 0),
+	Size = UDim2.new(0.24, -3, 1, 0),
 	BackgroundColor3 = Color.WoodLight,
 	BorderSizePixel = 0,
 	AutoButtonColor = false,
 	FontFace = ThaiUI.Font.BodyBold,
-	Text = "ลดเอฟเฟกต์",
+	Text = "ลดFX",
 	TextSize = 10,
 	TextColor3 = Color.Ivory,
 	ZIndex = 4,
 }, perfBar)
 make("UICorner", { CornerRadius = UDim.new(0, 6) }, fxBtn)
 
+local afkBtn = make("TextButton", {
+	LayoutOrder = 4,
+	Size = UDim2.new(0.26, -3, 1, 0),
+	BackgroundColor3 = Color.Indigo,
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "AFK 1คลิก",
+	TextSize = 10,
+	TextColor3 = Color.Ivory,
+	ZIndex = 4,
+}, perfBar)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, afkBtn)
+
+local function refreshPerfButtons()
+	fpsBtn.Text = "⚡ FPS: " .. tostring(curFpsCap)
+	fpsBtn.BackgroundColor3 = (curFpsCap == 60) and Color.Wood or ((curFpsCap == 30) and Color.Indigo or Color.GoldDim)
+	renderBtn.BackgroundColor3 = render3dOn and Color.Jade or Color.Oxblood
+	renderBtn.Text = render3dOn and "3D: เปิด" or "3D: ปิด"
+	fxBtn.BackgroundColor3 = lowFxApplied and Color.Jade or Color.WoodLight
+	fxBtn.Text = lowFxApplied and "ลดFX ✓" or "ลดFX"
+	afkBtn.BackgroundColor3 = ultraAfkOn and Color.GoldDim or Color.Indigo
+	afkBtn.Text = ultraAfkOn and "AFK: เปิด ✓" or "AFK 1คลิก"
+end
+
 local function toggle3DRender()
 	render3dOn = not render3dOn
 	pcall(function()
 		RunService:Set3dRenderingEnabled(render3dOn)
 	end)
-	renderBtn.BackgroundColor3 = render3dOn and Color.Jade or Color.Oxblood
-	renderBtn.Text = render3dOn and "3D: เปิด (F7)" or "3D: ปิด (F7)"
+	if render3dOn and ultraAfkOn then
+		ultraAfkOn = false
+	end
+	refreshPerfButtons()
 end
+
+local function toggleUltraAfk()
+	ultraAfkOn = not ultraAfkOn
+	if ultraAfkOn then
+		applyLowFx()
+		applyFpsCap(15)
+		render3dOn = false
+		pcall(function()
+			RunService:Set3dRenderingEnabled(false)
+		end)
+		setMuted(true)
+	else
+		render3dOn = true
+		pcall(function()
+			RunService:Set3dRenderingEnabled(true)
+		end)
+		applyFpsCap(60)
+		setMuted(false)
+	end
+	refreshPerfButtons()
+	saveConfigNow()
+end
+
+-- Apply saved per-account FPS/LowFX automatically on startup (3D stays safely ON until toggled)
+if curFpsCap ~= 60 then
+	applyFpsCap(curFpsCap)
+end
+if lowFxApplied then
+	task.defer(applyLowFx)
+end
+refreshPerfButtons()
 
 table.insert(connections, fpsBtn.Activated:Connect(function()
 	local nextCap = (curFpsCap == 60) and 30 or ((curFpsCap == 30) and 15 or 60)
 	applyFpsCap(nextCap)
-	fpsBtn.Text = "⚡ FPS: " .. tostring(nextCap)
-	fpsBtn.BackgroundColor3 = (nextCap == 60) and Color.Wood or ((nextCap == 30) and Color.Indigo or Color.GoldDim)
+	refreshPerfButtons()
+	saveConfigNow()
 end))
 table.insert(connections, renderBtn.Activated:Connect(toggle3DRender))
 table.insert(connections, fxBtn.Activated:Connect(function()
 	applyLowFx()
-	fxBtn.BackgroundColor3 = Color.Jade
-	fxBtn.Text = "ลดเอฟเฟกต์ ✓"
+	refreshPerfButtons()
+	saveConfigNow()
 end))
+table.insert(connections, afkBtn.Activated:Connect(toggleUltraAfk))
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed or UserInputService:GetFocusedTextBox() then
 		return
