@@ -2907,6 +2907,24 @@ function AutoFishing.closeBuyerGui()
 	if not bg or not bg.Enabled then
 		return
 	end
+	-- 0) Cleanest & 100% deterministic: invoke FishBuyerClient's own setOpen(false) registered in ThaiUI.Closers!
+	pcall(function()
+		local mod = ReplicatedStorage:FindFirstChild("ThaiUI")
+		if mod and mod:IsA("ModuleScript") then
+			local thaiUI = require(mod)
+			if type(thaiUI) == "table" and type(thaiUI.Closers) == "table" and type(thaiUI.Closers["FishBuyerGui"]) == "function" then
+				thaiUI.Closers["FishBuyerGui"]()
+			end
+		end
+	end)
+	local wt0 = os.clock()
+	while (os.clock() - wt0) < 0.45 and bg.Enabled do
+		task.wait(0.05)
+	end
+	if not bg.Enabled then
+		return
+	end
+
 	local closeBtn = AutoFishing.findBuyerButton(bg, function(b)
 		return b.Text == "✕" or b.Text == "×" or b.Text == "X"
 	end)
@@ -3051,7 +3069,7 @@ function AutoFishing.sellAllFishNow()
 			end
 			AutoFishing.triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
 			local wt = os.clock()
-			while (os.clock() - wt) < 1.25 and AutoFishing.lastBuyerAt == prevAt do
+			while (os.clock() - wt) < 2.2 and AutoFishing.lastBuyerAt == prevAt do
 				task.wait(0.05)
 			end
 		end
@@ -3091,6 +3109,7 @@ function AutoFishing.sellAllFishNow()
 				end
 				AutoFishing.waitForBagSyncAfterSell(prevSyncAt, prevFishCount)
 				task.wait(randRange(0.35, 0.55))
+				AutoFishing.closeBuyerGui()
 				return finish(true)
 			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
 				AutoFishing.setStatus("ขายปลาไม่สำเร็จ: " .. fastMsg)
@@ -3532,6 +3551,12 @@ function AutoFishing.stepLoop()
 		AutoFishing.setMouseHeld(false)
 		task.wait(0.35)
 		return
+	end
+
+	-- Safety net: if FishBuyerGui is stuck open while we're NOT actively selling, close it cleanly via ThaiUI.Closers
+	local strayBuyer = PlayerGui:FindFirstChild("FishBuyerGui")
+	if strayBuyer and strayBuyer.Enabled then
+		AutoFishing.closeBuyerGui()
 	end
 
 	local char, hum, hrp = AutoMiner.getCharParts()
@@ -4307,7 +4332,7 @@ local panel = make("Frame", {
 		BackgroundColor3 = Color.GoldDim,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "v10.4",
+		Text = "v10.5",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,

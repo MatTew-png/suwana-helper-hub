@@ -769,6 +769,24 @@ function AutoFishing:closeBuyerGui()
 	if not bg or not bg.Enabled then
 		return
 	end
+	-- 0) Cleanest & 100% deterministic: invoke FishBuyerClient's own setOpen(false) registered in ThaiUI.Closers!
+	pcall(function()
+		local mod = ReplicatedStorage:FindFirstChild("ThaiUI")
+		if mod and mod:IsA("ModuleScript") then
+			local thaiUI = require(mod) :: any
+			if type(thaiUI) == "table" and type(thaiUI.Closers) == "table" and type(thaiUI.Closers["FishBuyerGui"]) == "function" then
+				thaiUI.Closers["FishBuyerGui"]()
+			end
+		end
+	end)
+	local wt0 = os.clock()
+	while (os.clock() - wt0) < 0.45 and bg.Enabled do
+		task.wait(0.05)
+	end
+	if not bg.Enabled then
+		return
+	end
+
 	local closeBtn = self:findBuyerButton(bg, function(b)
 		return b.Text == "✕" or b.Text == "×" or b.Text == "X"
 	end)
@@ -916,7 +934,7 @@ function AutoFishing:sellAllFishNow(): boolean
 			end
 			self:triggerNearestBuyerPrompt(hrp.Position, attempt == 2)
 			local wt = os.clock()
-			while (os.clock() - wt) < 1.25 and self.lastBuyerAt == prevAt do
+			while (os.clock() - wt) < 2.2 and self.lastBuyerAt == prevAt do
 				task.wait(0.05)
 			end
 		end
@@ -956,6 +974,7 @@ function AutoFishing:sellAllFishNow(): boolean
 				end
 				self:waitForBagSyncAfterSell(prevSyncAt, prevFishCount)
 				task.wait(randRange(0.35, 0.55))
+				self:closeBuyerGui()
 				return finish(true)
 			elseif okFast and type(fastMsg) == "string" and #fastMsg > 0 then
 				self:setStatus("ขายปลาไม่สำเร็จ: " .. fastMsg)
@@ -1448,6 +1467,12 @@ function AutoFishing:stepLoop()
 		self:setMouseHeld(false)
 		task.wait(0.35)
 		return
+	end
+
+	-- Safety net: if FishBuyerGui is stuck open while we're NOT actively selling, close it cleanly via ThaiUI.Closers
+	local strayBuyer = PlayerGui:FindFirstChild("FishBuyerGui") :: ScreenGui?
+	if strayBuyer and strayBuyer.Enabled then
+		self:closeBuyerGui()
 	end
 
 	local _, hum, hrp = self:getCharParts()
