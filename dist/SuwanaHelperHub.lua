@@ -528,6 +528,11 @@ function AutoConsume.tryUseStat(attrName, labelTh, threshold, slot, cooldown)
 	return true
 end
 
+function AutoConsume.isMeditating()
+	local char = LocalPlayer.Character
+	return char ~= nil and char:GetAttribute("TempleMeditating") == true
+end
+
 function AutoConsume.evaluateAndConsume()
 	if not AutoConsume.isAlive() then
 		return
@@ -538,6 +543,13 @@ function AutoConsume.evaluateAndConsume()
 	end
 
 	if not AUTO_CFG.ENABLED then
+		return
+	end
+	if AutoConsume.isMeditating() then
+		AutoConsume.statState.Hunger.failedAttempts = 0
+		AutoConsume.statState.Hunger.lastAttemptPct = nil
+		AutoConsume.statState.Thirst.failedAttempts = 0
+		AutoConsume.statState.Thirst.lastAttemptPct = nil
 		return
 	end
 	if os.clock() < AutoConsume.busyUntil then
@@ -3770,11 +3782,80 @@ end
 -- =========================================================
 -- [MODULE 8] MenuHub UI — หน้าต่างรวมแบบแท็บ + ปุ่มหน้าถัดไป (ช่อง 21)
 -- =========================================================
-local function stopAll()
+	local CFG_FILE = "suwana_cfg_" .. tostring(LocalPlayer.UserId) .. ".json"
+	local function saveConfigNow()
+		pcall(function()
+			local wf = writefile
+			if type(wf) ~= "function" then
+				return
+			end
+			local data = {
+				auto = {
+					ENABLED = AUTO_CFG.ENABLED,
+					FOOD_SLOT = AUTO_CFG.FOOD_SLOT,
+					WATER_SLOT = AUTO_CFG.WATER_SLOT,
+					HUNGER_THRESHOLD = AUTO_CFG.HUNGER_THRESHOLD,
+					THIRST_THRESHOLD = AUTO_CFG.THIRST_THRESHOLD,
+					AUTO_WEATHER_FOOD = AUTO_CFG.AUTO_WEATHER_FOOD,
+					AUTO_WEATHER_WEAR = AUTO_CFG.AUTO_WEATHER_WEAR,
+					TEMP_HOT_THRESHOLD = AUTO_CFG.TEMP_HOT_THRESHOLD,
+					TEMP_COLD_THRESHOLD = AUTO_CFG.TEMP_COLD_THRESHOLD,
+				},
+				fish = {
+					ROD_SLOT = FISH_CFG.ROD_SLOT,
+					CAST_POWER = FISH_CFG.CAST_POWER,
+					AUTO_SELL = FISH_CFG.AUTO_SELL,
+					FAST_SELL = FISH_CFG.FAST_SELL,
+					AUTO_RESTOCK = FISH_CFG.AUTO_RESTOCK,
+				},
+				miner = {
+					WALK_TO_ORE = MINER_CFG.WALK_TO_ORE,
+					PRIORITY_MODE = MINER_CFG.PRIORITY_MODE,
+					REGION_FILTER = MINER_CFG.REGION_FILTER,
+					SEARCH_RADIUS = MINER_CFG.SEARCH_RADIUS,
+					ROADMAP_ENABLED = MINER_CFG.ROADMAP_ENABLED,
+					RETURN_MODE = MINER_CFG.RETURN_MODE,
+				},
+				radar = {
+					ENABLED = RADAR_CFG.ENABLED,
+					MAP_PINS = RADAR_CFG.MAP_PINS,
+					WORLD_MARKERS = RADAR_CFG.WORLD_MARKERS,
+					NOTIFY = RADAR_CFG.NOTIFY,
+				},
+			}
+			wf(CFG_FILE, game:GetService("HttpService"):JSONEncode(data))
+		end)
+	end
+	pcall(function()
+		local rf, isf = readfile, isfile
+		if type(rf) == "function" and (type(isf) ~= "function" or isf(CFG_FILE)) then
+			local raw = rf(CFG_FILE)
+			if type(raw) == "string" and #raw > 2 then
+				local decoded = game:GetService("HttpService"):JSONDecode(raw)
+				if type(decoded) == "table" then
+					if type(decoded.auto) == "table" then
+						for k, v in pairs(decoded.auto) do AUTO_CFG[k] = v end
+					end
+					if type(decoded.fish) == "table" then
+						for k, v in pairs(decoded.fish) do FISH_CFG[k] = v end
+					end
+					if type(decoded.miner) == "table" then
+						for k, v in pairs(decoded.miner) do MINER_CFG[k] = v end
+					end
+					if type(decoded.radar) == "table" then
+						for k, v in pairs(decoded.radar) do RADAR_CFG[k] = v end
+					end
+				end
+			end
+		end
+	end)
+
+	local function stopAll()
 	if not running then
 		return
 	end
 	running = false
+	saveConfigNow()
 	for _, conn in ipairs(connections) do
 		conn:Disconnect()
 	end
@@ -3850,46 +3931,97 @@ local panel = make("Frame", {
 	Visible = false,
 	ZIndex = 2,
 }, gui)
-make("UICorner", { CornerRadius = UDim.new(0, 14) }, panel)
-ThaiUI.stroke(panel, Color.Gold, 2)
-make("UIGradient", {
-	Rotation = 90,
-	Color = ColorSequence.new(Color.WoodDark, Color.WoodBlack),
-}, panel)
+	make("UICorner", { CornerRadius = UDim.new(0, 14) }, panel)
+	ThaiUI.stroke(panel, Color.Gold, 2)
+	make("UIGradient", {
+		Rotation = 90,
+		Color = ColorSequence.new(Color.WoodDark, Color.WoodBlack),
+	}, panel)
+	local panelScale = make("UIScale", { Name = "PopScale", Scale = 1 }, panel)
 
-local header = make("Frame", {
-	Size = UDim2.new(1, 0, 0, 40),
-	BackgroundTransparency = 1,
-	ZIndex = 3,
-}, panel)
+	local miniPill = make("TextButton", {
+		Name = "MiniHudPill",
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 14),
+		Size = UDim2.fromOffset(250, 32),
+		BackgroundColor3 = Color.WoodDeep,
+		BackgroundTransparency = 0.08,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "● Suwana Hub · กดเพื่อเปิด",
+		TextSize = 11,
+		TextColor3 = Color.GoldBright,
+		Visible = false,
+		ZIndex = 20,
+	}, gui)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, miniPill)
+	ThaiUI.stroke(miniPill, Color.Gold, 1.5, 0.2)
 
-make("TextLabel", {
-	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(14, 0),
-	Size = UDim2.new(1, -54, 1, 0),
-	FontFace = ThaiUI.Font.Title,
-	Text = "เมนูเสริม v9.1 (หน้า 2)",
-	TextSize = 18,
-	TextColor3 = Color.GoldBright,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	ZIndex = 4,
-}, header)
+	local header = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 40),
+		BackgroundTransparency = 1,
+		Active = true,
+		ZIndex = 3,
+	}, panel)
 
-local closeBtn = make("TextButton", {
-	AnchorPoint = Vector2.new(1, 0.5),
-	Position = UDim2.new(1, -10, 0.5, 0),
-	Size = UDim2.fromOffset(28, 28),
-	BackgroundColor3 = Color.Oxblood,
-	BorderSizePixel = 0,
-	AutoButtonColor = false,
-	FontFace = ThaiUI.Font.BodyBold,
-	Text = "✕",
-	TextSize = 14,
-	TextColor3 = Color.Ivory,
-	ZIndex = 4,
-}, header)
-make("UICorner", { CornerRadius = UDim.new(0, 8) }, closeBtn)
-ThaiUI.stroke(closeBtn, Color.Gold, 1, 0.5)
+	make("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(14, 0),
+		Size = UDim2.fromOffset(82, 40),
+		FontFace = ThaiUI.Font.Title,
+		Text = "เมนูเสริม",
+		TextSize = 18,
+		TextColor3 = Color.GoldBright,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
+	}, header)
+
+	local verBadge = make("TextLabel", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromOffset(96, 20),
+		Size = UDim2.fromOffset(48, 20),
+		BackgroundColor3 = Color.GoldDim,
+		BorderSizePixel = 0,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "v10.0",
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+		ZIndex = 4,
+	}, header)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, verBadge)
+
+	local minBtn = make("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -44, 0.5, 0),
+		Size = UDim2.fromOffset(28, 28),
+		BackgroundColor3 = Color.WoodLight,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "—",
+		TextSize = 14,
+		TextColor3 = Color.GoldPale,
+		ZIndex = 4,
+	}, header)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, minBtn)
+	ThaiUI.stroke(minBtn, Color.GoldDim, 1, 0.4)
+
+	local closeBtn = make("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -10, 0.5, 0),
+		Size = UDim2.fromOffset(28, 28),
+		BackgroundColor3 = Color.Oxblood,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "✕",
+		TextSize = 14,
+		TextColor3 = Color.Ivory,
+		ZIndex = 4,
+	}, header)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, closeBtn)
+	ThaiUI.stroke(closeBtn, Color.Gold, 1, 0.5)
 
 local divider = make("Frame", {
 	Position = UDim2.fromOffset(14, 40),
@@ -4073,6 +4205,17 @@ local function createTab(id, order, labelText, tabCount)
 	}, tabBar)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, btn)
 	local st = ThaiUI.stroke(btn, Color.Gold, 1, 1)
+	local dot = make("Frame", {
+		Name = "ActiveDot",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -2, 0, 2),
+		Size = UDim2.fromOffset(6, 6),
+		BackgroundColor3 = Color.JadeBright,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 5,
+	}, btn)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
 
 	local page = make("ScrollingFrame", {
 		Name = "Page_" .. id,
@@ -4098,7 +4241,7 @@ local function createTab(id, order, labelText, tabCount)
 		Padding = UDim.new(0, 8),
 	}, page)
 
-	tabs[id] = { btn = btn, stroke = st, page = page }
+	tabs[id] = { btn = btn, stroke = st, page = page, dot = dot }
 	return page
 end
 
@@ -5409,7 +5552,8 @@ refreshUI = function()
 	thirstCard.valueLabel.Text = math.floor(t + 0.5) .. "%"
 	thirstCard.fill.Size = UDim2.fromScale(t / 100, 1)
 
-	weatherLbl.Text = string.format("🌡 %d · %s · 👒%s 🧣%s · เย็น:%d อุ่น:%d", tempInt, AutoConsume.readDayTypeLabel(), hatTag, blkTag, coolCnt, warmCnt)
+	local medTag = AutoConsume.isMeditating() and " · 🧘สมาธิ" or ""
+	weatherLbl.Text = string.format("🌡 %d · %s · 👒%s 🧣%s · เย็น:%d อุ่น:%d%s", tempInt, AutoConsume.readDayTypeLabel(), hatTag, blkTag, coolCnt, warmCnt, medTag)
 	if temp >= AUTO_CFG.TEMP_HOT_THRESHOLD then
 		weatherLbl.TextColor3 = Color.Ember
 	elseif temp <= AUTO_CFG.TEMP_COLD_THRESHOLD then
@@ -5576,6 +5720,21 @@ refreshUI = function()
 	radarNotifyBtn.BackgroundColor3 = RADAR_CFG.NOTIFY and Color.GoldDim or Color.WoodLight
 	radarNotifyBtn.Text = RADAR_CFG.NOTIFY and "แจ้งเตือน: เปิด" or "แจ้งเตือน: ปิด"
 
+	local tabStates = {
+		auto = AUTO_CFG.ENABLED,
+		esp = ESP_CFG.ENABLED,
+		horse = HORSE_CFG.ENABLED,
+		miner = MINER_CFG.ENABLED,
+		cult = CULT_CFG.ENABLED,
+		fish = FISH_CFG.ENABLED,
+		radar = RADAR_CFG.ENABLED,
+	}
+	for tid, t in pairs(tabs) do
+		if t.dot then
+			t.dot.Visible = (tabStates[tid] == true)
+		end
+	end
+
 	local activeCount = (AUTO_CFG.ENABLED and 1 or 0)
 		+ (ESP_CFG.ENABLED and 1 or 0)
 		+ (HORSE_CFG.ENABLED and 1 or 0)
@@ -5585,15 +5744,73 @@ refreshUI = function()
 		+ (RADAR_CFG.ENABLED and 1 or 0)
 	tileBadge.Visible = activeCount > 0
 	tileBadge.Text = activeCount .. " ON"
+	local pillTemp = math.floor(AutoConsume.readBodyTemp() + 0.5)
+	local pillH = math.floor(AutoConsume.readPercent("Hunger") + 0.5)
+	local pillT = math.floor(AutoConsume.readPercent("Thirst") + 0.5)
+	miniPill.Text = string.format("● %d ON · 🌡%d · ข้าว%d%% น้ำ%d%%", activeCount, pillTemp, pillH, pillT)
 end
 
 local function setPanelOpen(isOpen)
-	panel.Visible = isOpen
-	backdrop.Visible = isOpen
 	if isOpen then
+		miniPill.Visible = false
+		panel.Visible = true
+		backdrop.Visible = true
+		panelScale.Scale = 0.94
+		TweenService:Create(panelScale, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
 		refreshUI()
+	else
+		panel.Visible = false
+		backdrop.Visible = false
+		saveConfigNow()
 	end
 end
+
+local function makeDraggable(handle, target, onClickNoDrag)
+	local dragging = false
+	local moved = false
+	local dragStart = Vector2.zero
+	local startPos = UDim2.new()
+	table.insert(connections, handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = false
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = target.Position
+		end
+	end))
+	table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+		if not dragging then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			if delta.Magnitude > 5 then
+				moved = true
+			end
+			if moved then
+				target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+			end
+		end
+	end))
+	table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			if not moved and onClickNoDrag then
+				onClickNoDrag()
+			end
+		end
+	end))
+end
+makeDraggable(header, panel, nil)
+makeDraggable(miniPill, miniPill, function()
+	miniPill.Visible = false
+	setPanelOpen(true)
+end)
+table.insert(connections, minBtn.Activated:Connect(function()
+	setPanelOpen(false)
+	miniPill.Visible = true
+	refreshUI()
+end))
 closePanelFn = function()
 	setPanelOpen(false)
 end

@@ -385,6 +385,11 @@ function AutoConsume:tryUseStat(attrName: string, labelTh: string, threshold: nu
 	return true
 end
 
+function AutoConsume:isMeditating(): boolean
+	local char = LocalPlayer.Character
+	return char ~= nil and char:GetAttribute("TempleMeditating") == true
+end
+
 function AutoConsume:evaluateAndConsume()
 	if not self:isAlive() then
 		return
@@ -396,6 +401,14 @@ function AutoConsume:evaluateAndConsume()
 	end
 
 	if not self.config.ENABLED then
+		return
+	end
+	-- Server marks TempleMeditating as busy (blocks consuming food/drinks) — pause cleanly without false "empty slot" alerts
+	if self:isMeditating() then
+		self.statState.Hunger.failedAttempts = 0
+		self.statState.Hunger.lastAttemptPct = nil
+		self.statState.Thirst.failedAttempts = 0
+		self.statState.Thirst.lastAttemptPct = nil
 		return
 	end
 	if os.clock() < self.busyUntil then
@@ -809,7 +822,8 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		thirstCard.valueLabel.Text = math.floor(t + 0.5) .. "%"
 		thirstCard.fill.Size = UDim2.fromScale(t / 100, 1)
 
-		weatherLbl.Text = string.format("🌡 %d · %s · 👒%s 🧣%s · เย็น:%d อุ่น:%d", tempInt, self:readDayTypeLabel(), hatTag, blkTag, coolCnt, warmCnt)
+		local medTag = if self:isMeditating() then " · 🧘สมาธิ" else ""
+		weatherLbl.Text = string.format("🌡 %d · %s · 👒%s 🧣%s · เย็น:%d อุ่น:%d%s", tempInt, self:readDayTypeLabel(), hatTag, blkTag, coolCnt, warmCnt, medTag)
 		if temp >= self.config.TEMP_HOT_THRESHOLD then
 			weatherLbl.TextColor3 = Color.Ember
 		elseif temp <= self.config.TEMP_COLD_THRESHOLD then

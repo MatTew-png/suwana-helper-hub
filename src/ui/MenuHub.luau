@@ -92,24 +92,76 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		Rotation = 90,
 		Color = ColorSequence.new(Color.WoodDark, Color.WoodBlack),
 	}, panel)
+	local panelScale = make("UIScale", { Name = "PopScale", Scale = 1 }, panel)
+
+	-- Floating draggable Mini-HUD Pill (when minimized with —)
+	local miniPill = make("TextButton", {
+		Name = "MiniHudPill",
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 14),
+		Size = UDim2.fromOffset(230, 32),
+		BackgroundColor3 = Color.WoodDeep,
+		BackgroundTransparency = 0.08,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "● Suwana Hub · กดเพื่อเปิด",
+		TextSize = 11,
+		TextColor3 = Color.GoldBright,
+		Visible = false,
+		ZIndex = 20,
+	}, gui)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, miniPill)
+	ThaiUI.stroke(miniPill, Color.Gold, 1.5, 0.2)
 
 	local header = make("Frame", {
 		Size = UDim2.new(1, 0, 0, 40),
 		BackgroundTransparency = 1,
+		Active = true,
 		ZIndex = 3,
 	}, panel)
 
 	make("TextLabel", {
 		BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(14, 0),
-		Size = UDim2.new(1, -54, 1, 0),
+		Size = UDim2.fromOffset(82, 40),
 		FontFace = ThaiUI.Font.Title,
-		Text = "เมนูเสริม v9.1 (หน้า 2)",
+		Text = "เมนูเสริม",
 		TextSize = 18,
 		TextColor3 = Color.GoldBright,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		ZIndex = 4,
 	}, header)
+
+	local verBadge = make("TextLabel", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromOffset(96, 20),
+		Size = UDim2.fromOffset(48, 20),
+		BackgroundColor3 = Color.GoldDim,
+		BorderSizePixel = 0,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "v10.0",
+		TextSize = 10,
+		TextColor3 = Color.Ivory,
+		ZIndex = 4,
+	}, header)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, verBadge)
+
+	local minBtn = make("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -44, 0.5, 0),
+		Size = UDim2.fromOffset(28, 28),
+		BackgroundColor3 = Color.WoodLight,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "—",
+		TextSize = 14,
+		TextColor3 = Color.GoldPale,
+		ZIndex = 4,
+	}, header)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, minBtn)
+	ThaiUI.stroke(minBtn, Color.GoldDim, 1, 0.4)
 
 	local closeBtn = make("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
@@ -343,6 +395,8 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 	local self = setmetatable({
 		gui = gui,
 		panel = panel,
+		panelScale = panelScale,
+		miniPill = miniPill,
 		backdrop = backdrop,
 		tabBar = tabBar,
 		tabRoot = tabRoot,
@@ -359,6 +413,55 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		connections = {} :: { RBXScriptConnection },
 		destroyed = false,
 	}, MenuHub)
+
+	-- Draggable helper (works on Mouse & Touch)
+	local function makeDraggable(handle: GuiObject, target: GuiObject, onClickNoDrag: (() -> ())?)
+		local dragging = false
+		local moved = false
+		local dragStart = Vector2.zero
+		local startPos = UDim2.new()
+		table.insert(self.connections, handle.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				moved = false
+				dragStart = Vector2.new(input.Position.X, input.Position.Y)
+				startPos = target.Position
+			end
+		end))
+		table.insert(self.connections, UserInputService.InputChanged:Connect(function(input)
+			if not dragging then
+				return
+			end
+			if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+				local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+				if delta.Magnitude > 5 then
+					moved = true
+				end
+				if moved then
+					target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+				end
+			end
+		end))
+		table.insert(self.connections, UserInputService.InputEnded:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+				dragging = false
+				if not moved and onClickNoDrag then
+					onClickNoDrag()
+				end
+			end
+		end))
+	end
+	makeDraggable(header, panel, nil)
+	makeDraggable(miniPill, miniPill, function()
+		self.miniPill.Visible = false
+		self:setOpen(true)
+	end)
+
+	table.insert(self.connections, minBtn.Activated:Connect(function()
+		self:setOpen(false)
+		self.miniPill.Visible = true
+		self:refresh()
+	end))
 
 	local hoverTweenInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 	table.insert(self.connections, menuTile.MouseEnter:Connect(function()
@@ -578,6 +681,17 @@ function MenuHub:addTab(id: string, title: string, isEnabledProvider: (() -> boo
 	}, self.tabBar)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, btn)
 	local st = self.thaiUI.stroke(btn, Color.Gold, 1, 1)
+	local dot = make("Frame", {
+		Name = "ActiveDot",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -2, 0, 2),
+		Size = UDim2.fromOffset(6, 6),
+		BackgroundColor3 = Color.JadeBright,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 5,
+	}, btn)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
 
 	local page = make("ScrollingFrame", {
 		Name = "Page_" .. id,
@@ -603,7 +717,7 @@ function MenuHub:addTab(id: string, title: string, isEnabledProvider: (() -> boo
 		Padding = UDim.new(0, 8),
 	}, page)
 
-	self.tabs[id] = { btn = btn, stroke = st, page = page }
+	self.tabs[id] = { btn = btn, stroke = st, page = page, dot = dot, isActive = isEnabledProvider }
 	if isEnabledProvider then
 		table.insert(self.activeCountProviders, isEnabledProvider)
 	end
@@ -646,20 +760,34 @@ function MenuHub:refresh()
 		fn()
 	end
 	local activeCount = 0
-	for _, check in ipairs(self.activeCountProviders) do
-		if check() then
-			activeCount += 1
+	for _, t in pairs(self.tabs) do
+		if t.isActive then
+			local on = t.isActive()
+			if t.dot then
+				t.dot.Visible = on
+			end
+			if on then
+				activeCount += 1
+			end
 		end
 	end
 	self.tileBadge.Visible = activeCount > 0
 	self.tileBadge.Text = activeCount .. " ON"
+	local temp = tonumber(LocalPlayer:GetAttribute("BodyTemp")) or 50
+	self.miniPill.Text = string.format("● %d ON · 🌡%d · เปิด Hub", activeCount, math.floor(temp + 0.5))
 end
 
 function MenuHub:setOpen(isOpen: boolean)
-	self.panel.Visible = isOpen
-	self.backdrop.Visible = isOpen
 	if isOpen then
+		self.miniPill.Visible = false
+		self.panel.Visible = true
+		self.backdrop.Visible = true
+		self.panelScale.Scale = 0.94
+		TweenService:Create(self.panelScale, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
 		self:refresh()
+	else
+		self.panel.Visible = false
+		self.backdrop.Visible = false
 	end
 end
 
