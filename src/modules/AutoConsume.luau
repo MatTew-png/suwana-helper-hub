@@ -26,6 +26,7 @@ export type Config = {
 	DRINK_COOLDOWN: number,
 	AUTO_WEATHER_FOOD: boolean,
 	AUTO_WEATHER_WEAR: boolean,
+	AUTO_MEDITATE_EAT: boolean,
 	TEMP_HOT_THRESHOLD: number,
 	TEMP_COLD_THRESHOLD: number,
 	WEATHER_FOOD_COOLDOWN: number,
@@ -47,6 +48,7 @@ local DEFAULT_CONFIG: Config = {
 	DRINK_COOLDOWN = 3.0,
 	AUTO_WEATHER_FOOD = true,
 	AUTO_WEATHER_WEAR = true,
+	AUTO_MEDITATE_EAT = false,
 	TEMP_HOT_THRESHOLD = 75,
 	TEMP_COLD_THRESHOLD = 25,
 	WEATHER_FOOD_COOLDOWN = 4.0,
@@ -115,6 +117,11 @@ function AutoConsume.new(overrides: { [string]: any }?)
 			Thirst = { failedAttempts = 0, lastAttemptPct = nil :: number?, backoffUntil = 0 },
 		},
 		busyUntil = 0,
+		meditateCycleActive = false,
+		meditateRetryAfter = 0,
+		meditateSatAt = 0,
+		wasMeditating = false,
+		lastMedType = nil :: string?,
 		running = false,
 		connections = {} :: { RBXScriptConnection },
 		loopThread = nil :: thread?,
@@ -390,6 +397,201 @@ function AutoConsume:isMeditating(): boolean
 	return char ~= nil and char:GetAttribute("TempleMeditating") == true
 end
 
+function AutoConsume:getMeditateType(): string
+	local char = LocalPlayer.Character
+	if char and char:GetAttribute("MeditateTier") ~= nil then
+		return "mystery"
+	end
+	return "temple"
+end
+
+function AutoConsume:getMeditateRemote(medType: string): RemoteEvent?
+	if medType == "mystery" then
+		local folder = ReplicatedStorage:FindFirstChild("MysteryMeditation")
+		local rem = folder and folder:FindFirstChild("Action")
+		if rem and rem:IsA("RemoteEvent") then
+			return rem
+		end
+	else
+		local rem = ReplicatedStorage:FindFirstChild("TempleMeditationRemote")
+		if rem and rem:IsA("RemoteEvent") then
+			return rem
+		end
+	end
+	return nil
+end
+
+function AutoConsume:shouldInterruptMeditation(): boolean
+	if not self.config.AUTO_MEDITATE_EAT or not self.config.ENABLED then
+		return false
+	end
+	local now = os.clock()
+	if self.meditateCycleActive or now < self.meditateRetryAfter then
+		return false
+	end
+	if (now - self.meditateSatAt) < 1.8 then
+		return false
+	end
+	local foodReady = not self:isFoodOnCooldown()
+	if self:readPercent("Thirst") < self.config.THIRST_THRESHOLD and now >= self.statState.Thirst.backoffUntil then
+		return true
+	end
+	if foodReady and self:readPercent("Hunger") < self.config.HUNGER_THRESHOLD and now >= self.statState.Hunger.backoffUntil then
+		return true
+	end
+	if foodReady and self.config.AUTO_WEATHER_FOOD then
+		local temp = self:readBodyTemp()
+		if temp >= self.config.TEMP_HOT_THRESHOLD and now >= self.weatherBackoff.hot then
+			return true
+		end
+		if temp <= self.config.TEMP_COLD_THRESHOLD and now >= self.weatherBackoff.cold then
+			return true
+		end
+	end
+	return false
+end
+
+function AutoConsume:runMeditateEatCycle()
+	if self.meditateCycleActive then
+		return
+	end
+	self.meditateCycleActive = true
+	if self.onChangeCallback then
+		self.onChangeCallback()
+	end
+
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local medType = self:getMeditateType()
+			self.lastMedType = medType
+			local rem = self:getMeditateRemote(medType)
+			if not rem then
+				self.meditateRetryAfter = os.clock() + 8
+				self:sendNotify("🧘 ไม่พบระบบสมาธิ", "ไม่พบรีโมทนั่งสมาธิ (" .. medType .. ")")
+				return
+			end
+
+			self:sendNotify("🧘 โหมดสมาธิ", "หิว/กระหาย/ร้อนหนาว — ลุกกินแป๊บ เดี๋ยวนั่งต่อ")
+			rem:FireServer("Stand")
+
+			local standDeadline = os.clock() + 2.5
+			while self.running and self:isAlive() and self:isMeditating() and os.clock() < standDeadline do
+				task.wait(0.15)
+			end
+			if self:isMeditating() then
+				self.meditateRetryAfter = os.clock() + 5
+				self:sendNotify("🧘 ลุกไม่สำเร็จ", "ลองรอสักครู่แล้วจะลองใหม่อีกครั้ง")
+				return
+			end
+
+			-- Let server clear TempleMeditating busy flag before consuming
+			task.wait(0.35)
+
+			-- 1) Weather cooler/warmer (at most 1 item per stand cycle to prevent hot↔cold ping-pong)
+			if self.running and self:isAlive() and self.config.AUTO_WEATHER_FOOD then
+				local temp = self:readBodyTemp()
+				local needCool = temp >= self.config.TEMP_HOT_THRESHOLD and os.clock() >= self.weatherBackoff.hot
+				local needWarm = temp <= self.config.TEMP_COLD_THRESHOLD and os.clock() >= self.weatherBackoff.cold
+				if needCool or needWarm then
+					local cdWait = os.clock() + 3.5
+					while self.running and self:isAlive() and self:isFoodOnCooldown() and os.clock() < cdWait do
+						task.wait(0.2)
+					end
+					if self:tryUseWeatherFood() then
+						task.wait(1.0)
+					end
+				end
+			end
+
+			-- 2) Hunger (eat up to 3 bites until >= HUNGER_THRESHOLD)
+			local hTries = 0
+			while self.running and self:isAlive() and hTries < 3 and self:readPercent("Hunger") < self.config.HUNGER_THRESHOLD do
+				local cdWait = os.clock() + 4.5
+				while self.running and self:isAlive() and self:isFoodOnCooldown() and os.clock() < cdWait do
+					task.wait(0.2)
+				end
+				if not self.running or not self:isAlive() then
+					break
+				end
+				local beforeH = self:readPercent("Hunger")
+				self:useSlot(self.config.FOOD_SLOT)
+				hTries += 1
+				local pollEnd = os.clock() + 2.2
+				while self.running and os.clock() < pollEnd and self:readPercent("Hunger") <= beforeH do
+					task.wait(0.15)
+				end
+				if self:readPercent("Hunger") <= beforeH then
+					self.statState.Hunger.backoffUntil = os.clock() + self.config.EMPTY_BACKOFF
+					self:sendNotify(
+						"ของหมดหรือใช้ไม่ได้",
+						string.format("ค่าอาหาร ช่อง %d ไม่เพิ่ม (พัก %d วิ)", self.config.FOOD_SLOT, self.config.EMPTY_BACKOFF)
+					)
+					break
+				end
+			end
+
+			-- 3) Thirst (drink up to 3 sips until >= THIRST_THRESHOLD)
+			local tTries = 0
+			while self.running and self:isAlive() and tTries < 3 and self:readPercent("Thirst") < self.config.THIRST_THRESHOLD do
+				if not self.running or not self:isAlive() then
+					break
+				end
+				local beforeT = self:readPercent("Thirst")
+				self:useSlot(self.config.WATER_SLOT)
+				tTries += 1
+				local pollEnd = os.clock() + 2.2
+				while self.running and os.clock() < pollEnd and self:readPercent("Thirst") <= beforeT do
+					task.wait(0.15)
+				end
+				if self:readPercent("Thirst") <= beforeT then
+					self.statState.Thirst.backoffUntil = os.clock() + self.config.EMPTY_BACKOFF
+					self:sendNotify(
+						"ของหมดหรือใช้ไม่ได้",
+						string.format("ค่าน้ำ ช่อง %d ไม่เพิ่ม (พัก %d วิ)", self.config.WATER_SLOT, self.config.EMPTY_BACKOFF)
+					)
+					break
+				end
+			end
+
+			-- 4) Sit back down cleanly
+			task.wait(0.35)
+			if self.running and self:isAlive() and self.config.AUTO_MEDITATE_EAT and self.config.ENABLED and not self:isMeditating() then
+				local sat = false
+				for _ = 1, 2 do
+					rem:FireServer("Sit")
+					local sitDeadline = os.clock() + 2.5
+					while self.running and self:isAlive() and not self:isMeditating() and os.clock() < sitDeadline do
+						task.wait(0.15)
+					end
+					if self:isMeditating() then
+						sat = true
+						break
+					end
+					task.wait(0.4)
+				end
+				if sat then
+					self.meditateSatAt = os.clock()
+					self.wasMeditating = true
+					self.meditateRetryAfter = os.clock() + 2.0
+					self:sendNotify("🧘 กลับมานั่งสมาธิ", "เติมพลังแล้ว นั่งสมาธิต่ออัตโนมัติ")
+				else
+					self.meditateRetryAfter = os.clock() + 5.0
+					self:sendNotify("🧘 นั่งต่อไม่สำเร็จ", "ตรวจสอบว่ายืนอยู่ในเขตแดนสมาธิ/เสื่อวัด")
+				end
+			end
+		end)
+
+		self.meditateCycleActive = false
+		if not ok then
+			self.meditateRetryAfter = os.clock() + 5.0
+			warn("[SuwanaHelper] meditateCycle error:", err)
+		end
+		if self.onChangeCallback then
+			self.onChangeCallback()
+		end
+	end)
+end
+
 function AutoConsume:evaluateAndConsume()
 	if not self:isAlive() then
 		return
@@ -403,12 +605,27 @@ function AutoConsume:evaluateAndConsume()
 	if not self.config.ENABLED then
 		return
 	end
-	-- Server marks TempleMeditating as busy (blocks consuming food/drinks) — pause cleanly without false "empty slot" alerts
-	if self:isMeditating() then
+
+	local meditatingNow = self:isMeditating()
+	if meditatingNow and not self.wasMeditating then
+		self.meditateSatAt = os.clock()
+		self.lastMedType = self:getMeditateType()
+	end
+	self.wasMeditating = meditatingNow
+
+	if self.meditateCycleActive then
+		return
+	end
+
+	-- Server marks TempleMeditating as busy (blocks consuming food/drinks)
+	if meditatingNow then
 		self.statState.Hunger.failedAttempts = 0
 		self.statState.Hunger.lastAttemptPct = nil
 		self.statState.Thirst.failedAttempts = 0
 		self.statState.Thirst.lastAttemptPct = nil
+		if self:shouldInterruptMeditation() then
+			self:runMeditateEatCycle()
+		end
 		return
 	end
 	if os.clock() < self.busyUntil then
@@ -608,29 +825,43 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 	}, weatherRow)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, equipNowBtn)
 
-	uiHelpers.makeStepperRow(page, 5, "กินข้าวเมื่อต่ำกว่า", "%", 5, 95, 5,
+	local medBtn = make("TextButton", {
+		LayoutOrder = 5,
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundColor3 = Color.WoodLight,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		FontFace = ThaiUI.Font.BodyBold,
+		Text = "🧘 โหมดสมาธิ (ลุกกิน+นั่งต่อ): ปิด",
+		TextSize = 11,
+		TextColor3 = Color.Ivory,
+	}, page)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, medBtn)
+	ThaiUI.stroke(medBtn, Color.GoldDim, 1, 0.35)
+
+	uiHelpers.makeStepperRow(page, 6, "กินข้าวเมื่อต่ำกว่า", "%", 5, 95, 5,
 		function() return self.config.HUNGER_THRESHOLD end,
 		function(v: number) self.config.HUNGER_THRESHOLD = v end,
 		function() self:evaluateAndConsume() end
 	)
-	uiHelpers.makeStepperRow(page, 6, "กินน้ำเมื่อต่ำกว่า", "%", 5, 95, 5,
+	uiHelpers.makeStepperRow(page, 7, "กินน้ำเมื่อต่ำกว่า", "%", 5, 95, 5,
 		function() return self.config.THIRST_THRESHOLD end,
 		function(v: number) self.config.THIRST_THRESHOLD = v end,
 		function() self:evaluateAndConsume() end
 	)
-	uiHelpers.makeStepperRow(page, 7, "กินแก้ร้อนเมื่อ ≥", "°", 60, 95, 5,
+	uiHelpers.makeStepperRow(page, 8, "กินแก้ร้อนเมื่อ ≥", "°", 60, 95, 5,
 		function() return self.config.TEMP_HOT_THRESHOLD end,
 		function(v: number) self.config.TEMP_HOT_THRESHOLD = v end,
 		function() self:evaluateAndConsume() end
 	)
-	uiHelpers.makeStepperRow(page, 8, "กินแก้หนาวเมื่อ ≤", "°", 5, 40, 5,
+	uiHelpers.makeStepperRow(page, 9, "กินแก้หนาวเมื่อ ≤", "°", 5, 40, 5,
 		function() return self.config.TEMP_COLD_THRESHOLD end,
 		function(v: number) self.config.TEMP_COLD_THRESHOLD = v end,
 		function() self:evaluateAndConsume() end
 	)
 
 	local testRow = make("Frame", {
-		LayoutOrder = 10,
+		LayoutOrder = 11,
 		Size = UDim2.new(1, 0, 0, 30),
 		BackgroundTransparency = 1,
 	}, page)
@@ -667,7 +898,7 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 	ThaiUI.stroke(testWaterBtn, Color.IndigoBright, 1, 0.3)
 
 	local slotRow = make("Frame", {
-		LayoutOrder = 9,
+		LayoutOrder = 10,
 		Size = UDim2.new(1, 0, 0, 30),
 		BackgroundTransparency = 1,
 	}, page)
@@ -755,7 +986,7 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 	local waterSlotValLbl = makeSlotPicker(2, "ช่องน้ำ", function() return self.config.WATER_SLOT end, function(v) self.config.WATER_SLOT = v end, "Thirst")
 
 	make("TextLabel", {
-		LayoutOrder = 11,
+		LayoutOrder = 12,
 		Size = UDim2.new(1, 0, 0, 26),
 		BackgroundTransparency = 1,
 		TextWrapped = true,
@@ -792,6 +1023,18 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 			self:ensureWeatherWear(true)
 			onStateChanged()
 		end)
+	end))
+	table.insert(self.connections, medBtn.Activated:Connect(function()
+		self.config.AUTO_MEDITATE_EAT = not self.config.AUTO_MEDITATE_EAT
+		if self.config.AUTO_MEDITATE_EAT then
+			self.meditateRetryAfter = 0
+			self.statState.Hunger.backoffUntil = 0
+			self.statState.Thirst.backoffUntil = 0
+			self.weatherBackoff.hot = 0
+			self.weatherBackoff.cold = 0
+			self:evaluateAndConsume()
+		end
+		onStateChanged()
 	end))
 	table.insert(self.connections, testFoodBtn.Activated:Connect(function()
 		self:useSlot(self.config.FOOD_SLOT)
@@ -846,6 +1089,16 @@ function AutoConsume:mountTab(page: Frame, ThaiUI: any, uiHelpers: any, onStateC
 		weatherFoodBtn.Text = if self.config.AUTO_WEATHER_FOOD then "แก้ร้อน/หนาว: เปิด" else "แก้ร้อน/หนาว: ปิด"
 		weatherWearBtn.BackgroundColor3 = self.config.AUTO_WEATHER_WEAR and Color.Jade or Color.WoodLight
 		weatherWearBtn.Text = if self.config.AUTO_WEATHER_WEAR then "ออโต้หมวก+ผ้า: เปิด" else "ออโต้หมวก+ผ้า: ปิด"
+		if self.meditateCycleActive then
+			medBtn.BackgroundColor3 = Color.GoldDim
+			medBtn.Text = "🧘 โหมดสมาธิ: กำลังลุกกินข้าว/น้ำ..."
+		elseif self.config.AUTO_MEDITATE_EAT then
+			medBtn.BackgroundColor3 = Color.Indigo
+			medBtn.Text = "🧘 โหมดสมาธิ (ลุกกิน+นั่งต่อ): เปิด"
+		else
+			medBtn.BackgroundColor3 = Color.WoodLight
+			medBtn.Text = "🧘 โหมดสมาธิ (ลุกกิน+นั่งต่อ): ปิด"
+		end
 	end
 end
 

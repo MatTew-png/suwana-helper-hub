@@ -115,6 +115,7 @@ local AUTO_CFG = {
 	DRINK_COOLDOWN = 3.0,
 	AUTO_WEATHER_FOOD = true,
 	AUTO_WEATHER_WEAR = true,
+	AUTO_MEDITATE_EAT = false,
 	TEMP_HOT_THRESHOLD = 75,
 	TEMP_COLD_THRESHOLD = 25,
 	WEATHER_FOOD_COOLDOWN = 4.0,
@@ -298,6 +299,12 @@ AutoConsume.statState = {
 	Thirst = { failedAttempts = 0, lastAttemptPct = nil, backoffUntil = 0 },
 }
 AutoConsume.busyUntil = 0
+AutoConsume.meditateCycleActive = false
+AutoConsume.meditateRetryAfter = 0
+AutoConsume.meditateSatAt = 0
+AutoConsume.wasMeditating = false
+AutoConsume.lastMedType = nil
+AutoConsume.onChangeCallback = nil
 AutoConsume.bagItems = {}
 AutoConsume.eqState = {}
 AutoConsume.bagHb0 = 55
@@ -533,6 +540,190 @@ function AutoConsume.isMeditating()
 	return char ~= nil and char:GetAttribute("TempleMeditating") == true
 end
 
+function AutoConsume.getMeditateType()
+	local char = LocalPlayer.Character
+	if char and char:GetAttribute("MeditateTier") ~= nil then
+		return "mystery"
+	end
+	return "temple"
+end
+
+function AutoConsume.getMeditateRemote(medType)
+	if medType == "mystery" then
+		local folder = ReplicatedStorage:FindFirstChild("MysteryMeditation")
+		local rem = folder and folder:FindFirstChild("Action")
+		if rem and rem:IsA("RemoteEvent") then
+			return rem
+		end
+	else
+		local rem = ReplicatedStorage:FindFirstChild("TempleMeditationRemote")
+		if rem and rem:IsA("RemoteEvent") then
+			return rem
+		end
+	end
+	return nil
+end
+
+function AutoConsume.shouldInterruptMeditation()
+	if not AUTO_CFG.AUTO_MEDITATE_EAT or not AUTO_CFG.ENABLED then
+		return false
+	end
+	local now = os.clock()
+	if AutoConsume.meditateCycleActive or now < AutoConsume.meditateRetryAfter then
+		return false
+	end
+	if (now - AutoConsume.meditateSatAt) < 1.8 then
+		return false
+	end
+	local foodReady = not AutoConsume.isFoodOnCooldown()
+	if AutoConsume.readPercent("Thirst") < AUTO_CFG.THIRST_THRESHOLD and now >= AutoConsume.statState.Thirst.backoffUntil then
+		return true
+	end
+	if foodReady and AutoConsume.readPercent("Hunger") < AUTO_CFG.HUNGER_THRESHOLD and now >= AutoConsume.statState.Hunger.backoffUntil then
+		return true
+	end
+	if foodReady and AUTO_CFG.AUTO_WEATHER_FOOD then
+		local temp = AutoConsume.readBodyTemp()
+		if temp >= AUTO_CFG.TEMP_HOT_THRESHOLD and now >= AutoConsume.weatherBackoff.hot then
+			return true
+		end
+		if temp <= AUTO_CFG.TEMP_COLD_THRESHOLD and now >= AutoConsume.weatherBackoff.cold then
+			return true
+		end
+	end
+	return false
+end
+
+function AutoConsume.runMeditateEatCycle()
+	if AutoConsume.meditateCycleActive then
+		return
+	end
+	AutoConsume.meditateCycleActive = true
+	if AutoConsume.onChangeCallback then
+		AutoConsume.onChangeCallback()
+	end
+
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local medType = AutoConsume.getMeditateType()
+			AutoConsume.lastMedType = medType
+			local rem = AutoConsume.getMeditateRemote(medType)
+			if not rem then
+				AutoConsume.meditateRetryAfter = os.clock() + 8
+				sendNotify("🧘 ไม่พบระบบสมาธิ", "ไม่พบรีโมทนั่งสมาธิ (" .. medType .. ")")
+				return
+			end
+
+			sendNotify("🧘 โหมดสมาธิ", "หิว/กระหาย/ร้อนหนาว — ลุกกินแป๊บ เดี๋ยวนั่งต่อ")
+			rem:FireServer("Stand")
+
+			local standDeadline = os.clock() + 2.5
+			while running and AutoConsume.isAlive() and AutoConsume.isMeditating() and os.clock() < standDeadline do
+				task.wait(0.15)
+			end
+			if AutoConsume.isMeditating() then
+				AutoConsume.meditateRetryAfter = os.clock() + 5
+				sendNotify("🧘 ลุกไม่สำเร็จ", "ลองรอสักครู่แล้วจะลองใหม่อีกครั้ง")
+				return
+			end
+
+			task.wait(0.35)
+
+			if running and AutoConsume.isAlive() and AUTO_CFG.AUTO_WEATHER_FOOD then
+				local temp = AutoConsume.readBodyTemp()
+				local needCool = temp >= AUTO_CFG.TEMP_HOT_THRESHOLD and os.clock() >= AutoConsume.weatherBackoff.hot
+				local needWarm = temp <= AUTO_CFG.TEMP_COLD_THRESHOLD and os.clock() >= AutoConsume.weatherBackoff.cold
+				if needCool or needWarm then
+					local cdWait = os.clock() + 3.5
+					while running and AutoConsume.isAlive() and AutoConsume.isFoodOnCooldown() and os.clock() < cdWait do
+						task.wait(0.2)
+					end
+					if AutoConsume.tryUseWeatherFood() then
+						task.wait(1.0)
+					end
+				end
+			end
+
+			local hTries = 0
+			while running and AutoConsume.isAlive() and hTries < 3 and AutoConsume.readPercent("Hunger") < AUTO_CFG.HUNGER_THRESHOLD do
+				local cdWait = os.clock() + 4.5
+				while running and AutoConsume.isAlive() and AutoConsume.isFoodOnCooldown() and os.clock() < cdWait do
+					task.wait(0.2)
+				end
+				if not running or not AutoConsume.isAlive() then
+					break
+				end
+				local beforeH = AutoConsume.readPercent("Hunger")
+				AutoConsume.useSlot(AUTO_CFG.FOOD_SLOT)
+				hTries += 1
+				local pollEnd = os.clock() + 2.2
+				while running and os.clock() < pollEnd and AutoConsume.readPercent("Hunger") <= beforeH do
+					task.wait(0.15)
+				end
+				if AutoConsume.readPercent("Hunger") <= beforeH then
+					AutoConsume.statState.Hunger.backoffUntil = os.clock() + AUTO_CFG.EMPTY_BACKOFF
+					sendNotify("ของหมดหรือใช้ไม่ได้", string.format("ค่าอาหาร ช่อง %d ไม่เพิ่ม (พัก %d วิ)", AUTO_CFG.FOOD_SLOT, AUTO_CFG.EMPTY_BACKOFF))
+					break
+				end
+			end
+
+			local tTries = 0
+			while running and AutoConsume.isAlive() and tTries < 3 and AutoConsume.readPercent("Thirst") < AUTO_CFG.THIRST_THRESHOLD do
+				if not running or not AutoConsume.isAlive() then
+					break
+				end
+				local beforeT = AutoConsume.readPercent("Thirst")
+				AutoConsume.useSlot(AUTO_CFG.WATER_SLOT)
+				tTries += 1
+				local pollEnd = os.clock() + 2.2
+				while running and os.clock() < pollEnd and AutoConsume.readPercent("Thirst") <= beforeT do
+					task.wait(0.15)
+				end
+				if AutoConsume.readPercent("Thirst") <= beforeT then
+					AutoConsume.statState.Thirst.backoffUntil = os.clock() + AUTO_CFG.EMPTY_BACKOFF
+					sendNotify("ของหมดหรือใช้ไม่ได้", string.format("ค่าน้ำ ช่อง %d ไม่เพิ่ม (พัก %d วิ)", AUTO_CFG.WATER_SLOT, AUTO_CFG.EMPTY_BACKOFF))
+					break
+				end
+			end
+
+			task.wait(0.35)
+			if running and AutoConsume.isAlive() and AUTO_CFG.AUTO_MEDITATE_EAT and AUTO_CFG.ENABLED and not AutoConsume.isMeditating() then
+				local sat = false
+				for _ = 1, 2 do
+					rem:FireServer("Sit")
+					local sitDeadline = os.clock() + 2.5
+					while running and AutoConsume.isAlive() and not AutoConsume.isMeditating() and os.clock() < sitDeadline do
+						task.wait(0.15)
+					end
+					if AutoConsume.isMeditating() then
+						sat = true
+						break
+					end
+					task.wait(0.4)
+				end
+				if sat then
+					AutoConsume.meditateSatAt = os.clock()
+					AutoConsume.wasMeditating = true
+					AutoConsume.meditateRetryAfter = os.clock() + 2.0
+					sendNotify("🧘 กลับมานั่งสมาธิ", "เติมพลังแล้ว นั่งสมาธิต่ออัตโนมัติ")
+				else
+					AutoConsume.meditateRetryAfter = os.clock() + 5.0
+					sendNotify("🧘 นั่งต่อไม่สำเร็จ", "ตรวจสอบว่ายืนอยู่ในเขตแดนสมาธิ/เสื่อวัด")
+				end
+			end
+		end)
+
+		AutoConsume.meditateCycleActive = false
+		if not ok then
+			AutoConsume.meditateRetryAfter = os.clock() + 5.0
+			warn("[SuwanaHelper] meditateCycle error:", err)
+		end
+		if AutoConsume.onChangeCallback then
+			AutoConsume.onChangeCallback()
+		end
+	end)
+end
+
 function AutoConsume.evaluateAndConsume()
 	if not AutoConsume.isAlive() then
 		return
@@ -545,11 +736,26 @@ function AutoConsume.evaluateAndConsume()
 	if not AUTO_CFG.ENABLED then
 		return
 	end
-	if AutoConsume.isMeditating() then
+
+	local meditatingNow = AutoConsume.isMeditating()
+	if meditatingNow and not AutoConsume.wasMeditating then
+		AutoConsume.meditateSatAt = os.clock()
+		AutoConsume.lastMedType = AutoConsume.getMeditateType()
+	end
+	AutoConsume.wasMeditating = meditatingNow
+
+	if AutoConsume.meditateCycleActive then
+		return
+	end
+
+	if meditatingNow then
 		AutoConsume.statState.Hunger.failedAttempts = 0
 		AutoConsume.statState.Hunger.lastAttemptPct = nil
 		AutoConsume.statState.Thirst.failedAttempts = 0
 		AutoConsume.statState.Thirst.lastAttemptPct = nil
+		if AutoConsume.shouldInterruptMeditation() then
+			AutoConsume.runMeditateEatCycle()
+		end
 		return
 	end
 	if os.clock() < AutoConsume.busyUntil then
@@ -3798,6 +4004,7 @@ end
 					THIRST_THRESHOLD = AUTO_CFG.THIRST_THRESHOLD,
 					AUTO_WEATHER_FOOD = AUTO_CFG.AUTO_WEATHER_FOOD,
 					AUTO_WEATHER_WEAR = AUTO_CFG.AUTO_WEATHER_WEAR,
+					AUTO_MEDITATE_EAT = AUTO_CFG.AUTO_MEDITATE_EAT,
 					TEMP_HOT_THRESHOLD = AUTO_CFG.TEMP_HOT_THRESHOLD,
 					TEMP_COLD_THRESHOLD = AUTO_CFG.TEMP_COLD_THRESHOLD,
 				},
@@ -3984,7 +4191,7 @@ local panel = make("Frame", {
 		BackgroundColor3 = Color.GoldDim,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "v10.0",
+		Text = "v10.1",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
@@ -4487,29 +4694,43 @@ local equipNowBtn = make("TextButton", {
 }, weatherRow)
 make("UICorner", { CornerRadius = UDim.new(0, 6) }, equipNowBtn)
 
-makeStepperRow(autoPage, 5, "กินข้าวเมื่อต่ำกว่า", "%", 5, 95, 5,
+local medBtn = make("TextButton", {
+	LayoutOrder = 5,
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundColor3 = Color.WoodLight,
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = ThaiUI.Font.BodyBold,
+	Text = "🧘 โหมดสมาธิ (ลุกกิน+นั่งต่อ): ปิด",
+	TextSize = 11,
+	TextColor3 = Color.Ivory,
+}, autoPage)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, medBtn)
+ThaiUI.stroke(medBtn, Color.GoldDim, 1, 0.35)
+
+makeStepperRow(autoPage, 6, "กินข้าวเมื่อต่ำกว่า", "%", 5, 95, 5,
 	function() return AUTO_CFG.HUNGER_THRESHOLD end,
 	function(v) AUTO_CFG.HUNGER_THRESHOLD = v end,
 	AutoConsume.evaluateAndConsume
 )
-makeStepperRow(autoPage, 6, "กินน้ำเมื่อต่ำกว่า", "%", 5, 95, 5,
+makeStepperRow(autoPage, 7, "กินน้ำเมื่อต่ำกว่า", "%", 5, 95, 5,
 	function() return AUTO_CFG.THIRST_THRESHOLD end,
 	function(v) AUTO_CFG.THIRST_THRESHOLD = v end,
 	AutoConsume.evaluateAndConsume
 )
-makeStepperRow(autoPage, 7, "กินแก้ร้อนเมื่อ ≥", "°", 60, 95, 5,
+makeStepperRow(autoPage, 8, "กินแก้ร้อนเมื่อ ≥", "°", 60, 95, 5,
 	function() return AUTO_CFG.TEMP_HOT_THRESHOLD end,
 	function(v) AUTO_CFG.TEMP_HOT_THRESHOLD = v end,
 	AutoConsume.evaluateAndConsume
 )
-makeStepperRow(autoPage, 8, "กินแก้หนาวเมื่อ ≤", "°", 5, 40, 5,
+makeStepperRow(autoPage, 9, "กินแก้หนาวเมื่อ ≤", "°", 5, 40, 5,
 	function() return AUTO_CFG.TEMP_COLD_THRESHOLD end,
 	function(v) AUTO_CFG.TEMP_COLD_THRESHOLD = v end,
 	AutoConsume.evaluateAndConsume
 )
 
 local slotRow = make("Frame", {
-	LayoutOrder = 9,
+	LayoutOrder = 10,
 	Size = UDim2.new(1, 0, 0, 30),
 	BackgroundTransparency = 1,
 }, autoPage)
@@ -4599,7 +4820,7 @@ local foodSlotValLbl = makeSlotPicker(1, "ช่องข้าว", function() 
 local waterSlotValLbl = makeSlotPicker(2, "ช่องน้ำ", function() return AUTO_CFG.WATER_SLOT end, function(v) AUTO_CFG.WATER_SLOT = v end, "Thirst")
 
 local testRow = make("Frame", {
-	LayoutOrder = 10,
+	LayoutOrder = 11,
 	Size = UDim2.new(1, 0, 0, 30),
 	BackgroundTransparency = 1,
 }, autoPage)
@@ -4636,7 +4857,7 @@ make("UICorner", { CornerRadius = UDim.new(0, 6) }, testWaterBtn)
 ThaiUI.stroke(testWaterBtn, Color.IndigoBright, 1, 0.3)
 
 make("TextLabel", {
-	LayoutOrder = 11,
+	LayoutOrder = 12,
 	Size = UDim2.new(1, 0, 0, 26),
 	BackgroundTransparency = 1,
 	TextWrapped = true,
@@ -5576,6 +5797,16 @@ refreshUI = function()
 	weatherFoodBtn.Text = AUTO_CFG.AUTO_WEATHER_FOOD and "แก้ร้อน/หนาว: เปิด" or "แก้ร้อน/หนาว: ปิด"
 	weatherWearBtn.BackgroundColor3 = AUTO_CFG.AUTO_WEATHER_WEAR and Color.Jade or Color.WoodLight
 	weatherWearBtn.Text = AUTO_CFG.AUTO_WEATHER_WEAR and "ออโต้หมวก+ผ้า: เปิด" or "ออโต้หมวก+ผ้า: ปิด"
+	if AutoConsume.meditateCycleActive then
+		medBtn.BackgroundColor3 = Color.GoldDim
+		medBtn.Text = "🧘 โหมดสมาธิ: กำลังลุกกินข้าว/น้ำ..."
+	elseif AUTO_CFG.AUTO_MEDITATE_EAT then
+		medBtn.BackgroundColor3 = Color.Indigo
+		medBtn.Text = "🧘 โหมดสมาธิ (ลุกกิน+นั่งต่อ): เปิด"
+	else
+		medBtn.BackgroundColor3 = Color.WoodLight
+		medBtn.Text = "🧘 โหมดสมาธิ (ลุกกิน+นั่งต่อ): ปิด"
+	end
 
 	if ESP_CFG.ENABLED then
 		toggleEspBtn.BackgroundColor3 = Color.Jade
@@ -5897,6 +6128,19 @@ table.insert(connections, equipNowBtn.Activated:Connect(function()
 		refreshUI()
 	end)
 end))
+table.insert(connections, medBtn.Activated:Connect(function()
+	AUTO_CFG.AUTO_MEDITATE_EAT = not AUTO_CFG.AUTO_MEDITATE_EAT
+	if AUTO_CFG.AUTO_MEDITATE_EAT then
+		AutoConsume.meditateRetryAfter = 0
+		AutoConsume.statState.Hunger.backoffUntil = 0
+		AutoConsume.statState.Thirst.backoffUntil = 0
+		AutoConsume.weatherBackoff.hot = 0
+		AutoConsume.weatherBackoff.cold = 0
+		AutoConsume.evaluateAndConsume()
+	end
+	refreshUI()
+end))
+AutoConsume.onChangeCallback = refreshUI
 table.insert(connections, testFoodBtn.Activated:Connect(function()
 	AutoConsume.useSlot(AUTO_CFG.FOOD_SLOT)
 end))

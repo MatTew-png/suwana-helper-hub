@@ -140,7 +140,7 @@ function MenuHub.new(options: { menuKey: string?, menuTitle: string?, toggleKey:
 		BackgroundColor3 = Color.GoldDim,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "v10.0",
+		Text = "v10.1",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
