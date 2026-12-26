@@ -2910,17 +2910,65 @@ function AutoFishing.closeBuyerGui()
 	local closeBtn = AutoFishing.findBuyerButton(bg, function(b)
 		return b.Text == "✕" or b.Text == "×" or b.Text == "X"
 	end)
+	-- 1) Most reliable across 3D-off / unfocused / GuiInset / small multi-window sizes: firesignal
 	if closeBtn then
-		AutoFishing.clickGuiButton(closeBtn, AutoFishing.uiClickOffsetY)
+		pcall(function()
+			local fn = firesignal
+			if type(fn) == "function" then
+				fn(closeBtn.Activated)
+			end
+		end)
 		local wt = os.clock()
-		while (os.clock() - wt) < 0.55 and bg.Enabled do
+		while (os.clock() - wt) < 0.35 and bg.Enabled do
 			task.wait(0.05)
 		end
 	end
+	-- 2) Fallback: firesignal on Dim (outside confirm modal)
+	if bg.Enabled then
+		local dim = bg:FindFirstChild("Dim")
+		if dim and dim:IsA("GuiButton") then
+			pcall(function()
+				local fn = firesignal
+				if type(fn) == "function" then
+					fn(dim.Activated)
+				end
+			end)
+			local wt = os.clock()
+			while (os.clock() - wt) < 0.30 and bg.Enabled do
+				task.wait(0.05)
+			end
+		end
+	end
+	-- 3) Fallback: click actual closeBtn with both 0 and GuiInset Y offsets
+	if bg.Enabled and closeBtn then
+		local okInset, topLeft = pcall(function()
+			return GuiService:GetGuiInset()
+		end)
+		local insetY = (okInset and typeof(topLeft) == "Vector2") and topLeft.Y or 36
+		for _, offY in ipairs({ 0, insetY }) do
+			AutoFishing.clickGuiButton(closeBtn, offY)
+			local wt = os.clock()
+			while (os.clock() - wt) < 0.35 and bg.Enabled do
+				task.wait(0.05)
+			end
+			if not bg.Enabled then
+				break
+			end
+		end
+	end
+	-- 4) Final fallback: click Dim safely near left-edge OUTSIDE the centered panel (never screen center!)
 	if bg.Enabled then
 		local dim = bg:FindFirstChild("Dim")
 		if dim and dim:IsA("GuiObject") then
-			AutoFishing.clickGuiButton(dim, AutoFishing.uiClickOffsetY)
+			local cx = math.max(8, math.floor(dim.AbsolutePosition.X + 16))
+			local cy = math.max(60, math.floor(dim.AbsolutePosition.Y + 140))
+			pcall(function()
+				VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
+				task.wait(0.04)
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+				task.wait(0.05)
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+			end)
 			task.wait(0.25)
 		end
 	end
@@ -4259,7 +4307,7 @@ local panel = make("Frame", {
 		BackgroundColor3 = Color.GoldDim,
 		BorderSizePixel = 0,
 		FontFace = ThaiUI.Font.BodyBold,
-		Text = "v10.3",
+		Text = "v10.4",
 		TextSize = 10,
 		TextColor3 = Color.Ivory,
 		ZIndex = 4,
